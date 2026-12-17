@@ -4,36 +4,10 @@ from typing import Literal
 from loguru import logger
 from pydantic import BaseModel
 
-from .inventory import HOST_ID, Inventory, Page, filter_software
-from .wire import JsonObject, KscError, as_id
+from .inventory import HostIdentity, Inventory, Page, filter_software
+from .wire import JsonObject, KscError
 
 CARD_PAGE_SIZE = 25
-
-
-class HostIdentity(BaseModel):
-    host_id: str
-    display_name: str | None = None
-    fqdn: str | None = None
-    dns_name: str | None = None
-    netbios_name: str | None = None
-    group_id: int | None = None
-    operating_system: str | None = None
-    os_build: int | None = None
-    last_agent_connection: str | None = None
-
-    @classmethod
-    def from_ksc(cls, row: JsonObject) -> HostIdentity:
-        return cls(
-            host_id=as_id(row.get(HOST_ID), "HostGroup.FindHosts"),
-            display_name=row.get("KLHST_WKS_DN"),
-            fqdn=row.get("KLHST_WKS_FQDN"),
-            dns_name=row.get("KLHST_WKS_DNSNAME"),
-            netbios_name=row.get("KLHST_WKS_WINHOSTNAME"),
-            group_id=row.get("KLHST_WKS_GROUPID"),
-            operating_system=row.get("KLHST_WKS_OS_NAME"),
-            os_build=row.get("KLHST_WKS_OS_BUILD_NUMBER"),
-            last_agent_connection=row.get("KLHST_WKS_LAST_NAGENT_CONNECTED"),
-        )
 
 
 class HostCard(BaseModel):

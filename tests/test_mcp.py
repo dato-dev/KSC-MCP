@@ -94,13 +94,30 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
 @pytest.mark.anyio
 async def test_group_software_report_counts_all_hosts_and_keeps_inventory_states() -> None:
     hosts = [
-        {"KLHST_WKS_HOSTNAME": name, "KLHST_WKS_GROUPID": group_id}
+        {
+            "KLHST_WKS_HOSTNAME": name,
+            "KLHST_WKS_GROUPID": group_id,
+            "grp_full_name": "Managed/Servers" if group_id == 7 else "Managed/Servers/SQL",
+        }
         for name, group_id in [("a", 7), ("b", 8), ("c", 8), ("d", 8)]
     ]
     app = {"DisplayName": "MULTIFACTOR Logon", "DisplayVersion": "1.5.1"}
     software = {
-        "a": [app, app, {**app, "DisplayVersion": "1.4.0"}],
-        "b": [app, {"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"}],
+        "a": [
+            app,
+            app,
+            {**app, "DisplayVersion": "1.4.0"},
+            {"DisplayName": "Smart EDR", "DisplayVersion": "5.0"},
+        ],
+        "b": [
+            app,
+            {"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"},
+            {
+                "DisplayName": "Multi-Factor Authentication Server",
+                "DisplayVersion": "8.0",
+                "Publisher": "Microsoft Corporation",
+            },
+        ],
         "c": [],
     }
 
@@ -111,20 +128,20 @@ async def test_group_software_report_counts_all_hosts_and_keeps_inventory_states
             case "Session.StartSession":
                 body = {"PxgRetVal": "abc"}
             case "HostGroup.GetGroupInfoEx":
-                group_path = {7: "Managed/Servers", 8: "Managed/Servers/SQL"}[payload["nGroupId"]]
-                body = {"PxgRetVal": {"grp_full_name": group_path}}
+                assert payload["nGroupId"] == 7
+                body = {"PxgRetVal": {"grp_full_name": "Managed/Servers"}}
             case "HostGroup.FindHosts":
                 assert payload["wstrFilter"] == "(|(KLHST_WKS_GROUPID=7)(KLHST_WKS_GROUPID_GP=7))"
+                assert "grp_full_name" in payload["vecFieldsToReturn"]
                 body = {"strAccessor": "host-search", "PxgRetVal": 4}
             case "ChunkAccessor.GetItemsChunk":
                 offset, count = payload["nStart"], payload["nCount"]
+                rows = hosts[offset : offset + min(count, 2)]
                 body = {
+                    "PxgRetVal": len(rows),
                     "pChunk": {
-                        "KLCSP_ITERATOR_ARRAY": [
-                            {"type": "params", "value": row}
-                            for row in hosts[offset : offset + count]
-                        ]
-                    }
+                        "KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row} for row in rows]
+                    },
                 }
             case "InventoryApi.GetHostInvProducts":
                 host_id = payload["szwHostId"]
@@ -242,7 +259,10 @@ async def test_group_software_report_can_limit_scope_and_scan_past_one_ksc_chunk
                             "KLEVP_EA_PARAM_1": {
                                 "item-1": {
                                     "type": "params",
-                                    "value": {"DisplayName": "Solar EDR Agent"},
+                                    "value": {
+                                        "DisplayName": "Solar EDR Agent",
+                                        "DisplayVersion": {"unexpected": True},
+                                    },
                                 },
                                 "item-2": {
                                     "type": "params",

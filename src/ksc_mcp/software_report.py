@@ -3,11 +3,10 @@ from itertools import batched
 from typing import Literal
 
 from anyio import create_task_group
-from loguru import logger
 from pydantic import BaseModel
 
-from .inventory import HOST_GROUP_ID, HOST_ID, Inventory, filter_software
-from .wire import JsonObject, KscError, as_id
+from .inventory import GROUP_PATH, HostIdentity, Inventory, filter_software
+from .wire import JsonObject, KscError
 
 Product = Literal["multifactor", "rt_edr"]
 ProductSelection = Literal["both", "multifactor", "rt_edr"]
@@ -62,6 +61,9 @@ async def read_host_software(
     result = {}
     for product in products:
         matches = filter_software(entries, product)
+        for match in matches:
+            if not isinstance(match.get("DisplayVersion"), str):
+                match["DisplayVersion"] = None
         result[product] = ProductInventory(
             status="found" if matches else "not_found", matches=matches
         )
@@ -78,29 +80,18 @@ async def group_software_report(
     limit: int,
 ) -> GroupSoftwareReport:
     group = await inventory.group(group_id)
-    group_path = group.get("grp_full_name")
-    group_paths: dict[int, str | None] = {group_id: group_path}
+    group_path = group.get(GROUP_PATH)
     rows = await inventory.group_hosts(group_id, include_subgroups)
-    hosts = {as_id(row.get(HOST_ID), "HostGroup.FindHosts"): row for row in rows}
+    hosts = {}
+    for row in rows:
+        host = HostIdentity.from_ksc(row)
+        path = row.get(GROUP_PATH, group_path if host.group_id == group_id else None)
+        hosts[host.host_id] = (host, path)
 
     products: tuple[Product, ...] = ("multifactor", "rt_edr") if product == "both" else (product,)
     coverage = {selected: dict.fromkeys(INVENTORY_STATUSES, 0) for selected in products}
     versions: Counter[tuple[Product, str, str | None]] = Counter()
     details: list[HostSoftware] = []
-
-    async def read_group_path(id_: int | None) -> str | None:
-        if id_ is None:
-            return None
-        if id_ not in group_paths:
-            try:
-                member_group = await inventory.group(id_)
-                group_paths[id_] = member_group.get("grp_full_name")
-            except KscError:
-                group_paths[id_] = None
-                logger.bind(event="group_path_unavailable").warning(
-                    "Administration group path is unavailable"
-                )
-        return group_paths[id_]
 
     checked: dict[str, dict[Product, ProductInventory]] = {}
 
@@ -112,7 +103,7 @@ async def group_software_report(
             for _, (host_id, _) in batch:
                 tasks.start_soon(check, host_id)
 
-        for index, (host_id, row) in batch:
+        for index, (host_id, (host, path)) in batch:
             installed = checked.pop(host_id)
             for selected, result in installed.items():
                 coverage[selected][result.status] += 1
@@ -123,15 +114,14 @@ async def group_software_report(
                     }
                 )
             if offset <= index < offset + limit:
-                member_group_id = row.get(HOST_GROUP_ID)
                 details.append(
                     HostSoftware(
                         host_id=host_id,
-                        display_name=row.get("KLHST_WKS_DN"),
-                        fqdn=row.get("KLHST_WKS_FQDN"),
-                        group_id=member_group_id,
-                        group_path=await read_group_path(member_group_id),
-                        last_agent_connection=row.get("KLHST_WKS_LAST_NAGENT_CONNECTED"),
+                        display_name=host.display_name,
+                        fqdn=host.fqdn,
+                        group_id=host.group_id,
+                        group_path=path,
+                        last_agent_connection=host.last_agent_connection,
                         products=installed,
                     )
                 )

@@ -9,6 +9,7 @@ from .wire import JsonObject, KscError, KscSession, as_count, as_id, as_object, 
 
 HOST_ID = "KLHST_WKS_HOSTNAME"
 HOST_GROUP_ID = "KLHST_WKS_GROUPID"
+GROUP_PATH = "grp_full_name"
 HOST_NAMES = ("KLHST_WKS_DN", "KLHST_WKS_FQDN", "KLHST_WKS_WINHOSTNAME", "KLHST_WKS_DNSNAME")
 HOST_FIELDS = (
     HOST_ID,
@@ -62,6 +63,38 @@ TASK_FIELDS = ("strTask", "txtDisplayName", "TASK_NAME", "TASKID_PRODUCT_NAME")
 SOFTWARE_FIELDS = ("ProductID", "DisplayName", "DisplayVersion", "Publisher", "InstallDate")
 FIND_LIFETIME = 60
 HOST_CHUNK_SIZE = 100
+MULTIFACTOR_NAMES = ("multifactor", "мультифактор")
+RT_EDR_NAMES = ("rtedr", "solaredr", "ртедр", "ртedr")
+SOFTWARE_FAMILIES = {
+    MULTIFACTOR_NAMES: re.compile(r"(?<![^\W_])(?:multifactor|мультифактор)", re.IGNORECASE),
+    RT_EDR_NAMES: re.compile(r"(?<![^\W_])(?:rt|solar|рт)[\W_]*(?:edr|едр)", re.IGNORECASE),
+}
+
+
+class HostIdentity(BaseModel):
+    host_id: str
+    display_name: str | None = None
+    fqdn: str | None = None
+    dns_name: str | None = None
+    netbios_name: str | None = None
+    group_id: int | None = None
+    operating_system: str | None = None
+    os_build: int | None = None
+    last_agent_connection: str | None = None
+
+    @classmethod
+    def from_ksc(cls, row: JsonObject) -> HostIdentity:
+        return cls(
+            host_id=as_id(row.get(HOST_ID), "HostGroup.FindHosts"),
+            display_name=row.get("KLHST_WKS_DN"),
+            fqdn=row.get("KLHST_WKS_FQDN"),
+            dns_name=row.get("KLHST_WKS_DNSNAME"),
+            netbios_name=row.get("KLHST_WKS_WINHOSTNAME"),
+            group_id=row.get(HOST_GROUP_ID),
+            operating_system=row.get("KLHST_WKS_OS_NAME"),
+            os_build=row.get("KLHST_WKS_OS_BUILD_NUMBER"),
+            last_agent_connection=row.get("KLHST_WKS_LAST_NAGENT_CONNECTED"),
+        )
 
 
 class Page(BaseModel):
@@ -152,7 +185,10 @@ class Inventory:
         response = await self.session.call(
             "ChunkAccessor.GetItemsChunk", strAccessor=accessor, nStart=offset, nCount=count
         )
-        return page_records(response, "pChunk", count)
+        received = as_count(response.get("PxgRetVal", count), "ChunkAccessor.GetItemsChunk")
+        if not 0 < received <= count:
+            raise KscError("Unexpected count in ChunkAccessor.GetItemsChunk")
+        return page_records(response, "pChunk", received)
 
     async def view(
         self,
@@ -231,6 +267,7 @@ class Inventory:
         fields = (
             HOST_ID,
             HOST_GROUP_ID,
+            GROUP_PATH,
             "KLHST_WKS_DN",
             "KLHST_WKS_FQDN",
             "KLHST_WKS_LAST_NAGENT_CONNECTED",
@@ -241,7 +278,8 @@ class Inventory:
             total,
         ):
             if accessor is not None:
-                for start in range(0, total, HOST_CHUNK_SIZE):
+                while len(rows) < total:
+                    start = len(rows)
                     count = min(HOST_CHUNK_SIZE, total - start)
                     rows.extend(await self.search_chunk(accessor, start, count))
         return rows
@@ -267,7 +305,7 @@ class Inventory:
     async def group(self, group_id: int) -> JsonObject:
         method = "HostGroup.GetGroupInfoEx"
         result = await self.session.result(
-            method, nGroupId=group_id, pArrAttributes=("id", "name", "grp_full_name")
+            method, nGroupId=group_id, pArrAttributes=("id", "name", GROUP_PATH)
         )
         return as_object(result, method)
 
@@ -394,6 +432,12 @@ def filter_software(rows: list[JsonObject], query: str | None) -> list[JsonObjec
     names = software_search_terms(query)
     if not names:
         return rows
+    if (pattern := SOFTWARE_FAMILIES.get(names)) is not None:
+        return [
+            row
+            for row in rows
+            if isinstance(name := row.get("DisplayName"), str) and pattern.search(name)
+        ]
     items = []
     for row in rows:
         name = row.get("DisplayName")
@@ -408,10 +452,10 @@ def software_search_terms(query: str | None) -> tuple[str, ...]:
     term = normalize(query)
     if not term:
         raise ValueError("Software search must contain letters or digits")
-    if term in {"multifactor", "мультифактор"}:
-        return ("multifactor", "мультифактор")
-    if term in {"rtedr", "solaredr", "ртедр"}:
-        return ("rtedr", "solaredr", "ртедр")
+    if term in MULTIFACTOR_NAMES:
+        return MULTIFACTOR_NAMES
+    if term in RT_EDR_NAMES:
+        return RT_EDR_NAMES
     return (term,)
 
 

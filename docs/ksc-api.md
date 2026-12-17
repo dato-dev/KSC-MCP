@@ -14,6 +14,7 @@ HTTP, и по `PxgError`. [Протокол и примеры JSON](https://supp
 | Задачи | `HostTasksSrvView` привязывает локальную задачу к хосту и отдаёт её состояние. `GroupTasksSrvView` включает задачи вышестоящих групп и суммарный прогресс. Для определения статуса отдельного узла внутри групповой задачи предусмотрен итератор статусов `Tasks.ResetHostIteratorForTaskStatusEx`. [Локальные задачи](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00323.html), [групповые задачи](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00327.html), [статус на узлах](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00588_a6bcfb502e372e359915334fd90ad3bdb.html) |
 | Уязвимости хоста | `v_vapm_vulnerability` связывает находку с внутренним ID хоста. Для текущих находок фильтр проверяет отсутствие `tmDisappear`. Доступны CVE при наличии, оценка Kaspersky, дата обнаружения и признак назначенного исправления. [Поля VAPM](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00360.html) |
 | Стороннее ПО | `InventoryApi.GetHostInvProducts` возвращает зарегистрированное на хосте ПО с полями `DisplayName` и `DisplayVersion`. [Инвентаризация хоста](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00526_a0f464854ef7836666be83a7fede55279.html) |
+| Версии ПО в группе | `HostGroup.FindHosts` выбирает хосты по прямой группе или по группе-предку и возвращает `grp_full_name`. Отчёт сопоставляет эту выборку с результатами `GetHostInvProducts` для каждого хоста. [Поля хоста](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00011.html), [фильтр по группе-предку](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00013.html) |
 | Управляемые продукты и компоненты | `GetHostProducts` даёт имя продукта и ключ версии, `GetComponentsForProductOnHost` — компоненты. Их версии состоят из четырёх 16-битных частей. [Продукты](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00519_a3462eed9c19e7c832333a09301a044aa.html), [компоненты](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00304.html) |
 
 ## Интерпретация данных
@@ -32,5 +33,5 @@ HTTP, и по `PxgError`. [Протокол и примеры JSON](https://supp
 
 На стенде стоит сверить ответы для одного известного хоста и его группы с
 консолью KSC, включая историческую и текущую находку и точные названия агентов.
-Следующие сценарии для разработки — разбивка версий ПО по группе, хостовые
-статусы групповых задач и отчёт по аппаратному составу парка.
+Следующие сценарии для разработки — хостовые статусы групповых задач и отчёт
+по аппаратному составу парка.
