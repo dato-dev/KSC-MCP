@@ -9,7 +9,8 @@ EXPORT_ROUTE = f"{EXPORT_PATH}/{{token}}"
 XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MAX_EXPORTS = 32
 MAX_EXPORT_BYTES = 32 * 1024 * 1024
-EXPORT_PATH_PATTERN = re.compile(rf"{EXPORT_PATH}/[0-9a-f]{{64}}")
+EXPORT_TOKEN_BYTES = 32
+EXPORT_PATH_PATTERN = re.compile(rf"{EXPORT_PATH}/[0-9a-f]{{{EXPORT_TOKEN_BYTES * 2}}}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +39,7 @@ class ReportExports:
             raise ValueError(
                 "Excel download storage is full. Retry after an existing link expires."
             )
-        token = token_hex(32)
+        token = token_hex(EXPORT_TOKEN_BYTES)
         self.files[token] = ExportFile(filename, content, now + EXPORT_TTL_SECONDS)
         return token
 

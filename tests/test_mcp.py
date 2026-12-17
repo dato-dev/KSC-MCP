@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from io import BytesIO, StringIO
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -28,20 +29,24 @@ def anyio_backend() -> str:
 @asynccontextmanager
 async def mcp_client(
     backend: Callable[[httpx.Request], httpx.Response],
+    *,
+    base_url: str = "http://localhost:8000",
 ) -> AsyncGenerator[httpx.AsyncClient]:
+    host = urlsplit(base_url).netloc
     settings = Settings.model_validate(
         {
             "ksc_url": "https://ksc.example.org:13299",
             "ksc_username": "reader",
             "ksc_password": "secret-ksc-password",
             "mcp_bearer_token": TOKEN,
+            "mcp_allowed_hosts": [host, "localhost:*"],
         }
     )
     app = create_app(settings, transport=httpx.MockTransport(backend))
     transport = httpx.ASGITransport(app=app)
     async with (
         app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as client,
+        httpx.AsyncClient(transport=transport, base_url=base_url) as client,
     ):
         yield client
 
@@ -95,8 +100,10 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("base_url", ["http://localhost:8000", "https://mcp.example.org"])
 async def test_excel_export_download_contains_the_same_report_and_all_hosts(
     monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
 ) -> None:
     now = 100.0
     monkeypatch.setattr("ksc_mcp.report_exports.monotonic", lambda: now)
@@ -147,7 +154,7 @@ async def test_excel_export_download_contains_the_same_report_and_all_hosts(
                 pytest.fail(f"Unexpected KSC method: {method}")
         return httpx.Response(200, json=body)
 
-    async with mcp_client(backend) as client:
+    async with mcp_client(backend, base_url=base_url) as client:
         result = await rpc(
             client,
             "tools/call",
@@ -157,7 +164,11 @@ async def test_excel_export_download_contains_the_same_report_and_all_hosts(
             },
         )
         exported = result["structuredContent"]
+        assert exported["download_url"].startswith(f"{base_url}/exports/")
         response = await client.get(exported["download_url"])
+        if base_url.startswith("https:"):
+            downgrade = await client.get(exported["download_url"].replace("https:", "http:", 1))
+            assert downgrade.status_code == 403
         invalid_url = exported["download_url"].rsplit("/", 1)[0] + "/" + "0" * 64
         assert (await client.get(invalid_url)).status_code == 404
         now += exported["expires_in_seconds"]
@@ -228,14 +239,21 @@ async def test_excel_export_download_contains_the_same_report_and_all_hosts(
 
 
 @pytest.mark.anyio
-async def test_excel_export_rejects_an_origin_with_http_user_info() -> None:
+@pytest.mark.parametrize(
+    ("base_url", "host"),
+    [
+        ("http://localhost:8000", "localhost:@untrusted.example"),
+        ("http://mcp.example.org", "mcp.example.org"),
+    ],
+)
+async def test_excel_export_rejects_an_unsafe_origin(base_url: str, host: str) -> None:
     def reject_backend(_: httpx.Request) -> httpx.Response:
         pytest.fail("An invalid export origin must not contact KSC")
 
-    async with mcp_client(reject_backend) as client:
+    async with mcp_client(reject_backend, base_url=base_url) as client:
         response = await client.post(
             "/mcp",
-            headers={**HEADERS, "Host": "localhost:@untrusted.example"},
+            headers={**HEADERS, "Host": host},
             json={
                 "jsonrpc": "2.0",
                 "id": 1,

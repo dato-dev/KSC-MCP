@@ -49,6 +49,20 @@ class GroupSoftwareReport(BaseModel):
     offset: int
     next_offset: int | None
 
+    def first_host_page(self) -> GroupSoftwareReport:
+        page = self.hosts[:DEFAULT_SOFTWARE_REPORT_PAGE_SIZE]
+        return self.model_copy(
+            update={
+                "hosts": page,
+                "next_offset": next_host_offset(0, len(page), self.total_hosts),
+            }
+        )
+
+
+def next_host_offset(offset: int, count: int, total: int) -> int | None:
+    end = offset + count
+    return end if count and end < total else None
+
 
 async def read_host_software(
     inventory: Inventory, host_id: str, products: tuple[Product, ...]
@@ -127,7 +141,6 @@ async def group_software_report(
                     )
                 )
 
-    next_offset = offset + len(details)
     return GroupSoftwareReport(
         group_id=group_id,
         group_path=group_path,
@@ -142,5 +155,5 @@ async def group_software_report(
         ],
         hosts=details,
         offset=offset,
-        next_offset=next_offset if details and next_offset < len(hosts) else None,
+        next_offset=next_host_offset(offset, len(details), len(hosts)),
     )

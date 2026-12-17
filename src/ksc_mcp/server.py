@@ -15,6 +15,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
+from starlette.datastructures import URL
 
 from .host_card import HostCardResult, build_host_card
 from .inventory import Inventory, Page
@@ -58,6 +59,12 @@ def is_export_request(request: Request) -> bool:
     return request.method == "GET" and EXPORT_PATH_PATTERN.fullmatch(path) is not None
 
 
+def secure_export_url(url: URL) -> bool:
+    return url.scheme == "https" or (
+        url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")
+    )
+
+
 def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> None:
     read_only = ToolAnnotations(
         readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
@@ -65,12 +72,11 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
     export_slots = CapacityLimiter(2)
 
     @asynccontextmanager
-    async def inventory(tool_name: str) -> AsyncGenerator[Inventory]:
+    async def tool_activity(tool_name: str) -> AsyncGenerator[None]:
         started = perf_counter()
         with logger.contextualize(tool=tool_name):
             try:
-                async with client.session() as session:
-                    yield Inventory(session)
+                yield
             except Exception as exc:
                 level = "WARNING" if isinstance(exc, (KscError, ValueError)) else "ERROR"
                 logger.bind(
@@ -83,6 +89,11 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
                 logger.bind(event="mcp_tool_completed", duration_ms=elapsed_ms(started)).info(
                     "MCP tool completed"
                 )
+
+    @asynccontextmanager
+    async def inventory(tool_name: str) -> AsyncGenerator[Inventory]:
+        async with tool_activity(tool_name), client.session() as session:
+            yield Inventory(session)
 
     @mcp.tool(annotations=read_only)
     async def get_ksc_server_info() -> JsonObject:
@@ -239,36 +250,31 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
             raise ValueError("Excel download links require the MCP HTTP transport")
         base_url = request.base_url
         if (
-            base_url.scheme not in ("http", "https")
-            or not base_url.hostname
+            not base_url.hostname
             or request.headers.get("host") != base_url.netloc
             or base_url.username is not None
             or base_url.query
             or base_url.fragment
         ):
             raise ValueError("The MCP request has an invalid origin for a download link")
-        async with export_slots, inventory("export_group_software_versions") as ksc:
-            report = await group_software_report(
-                ksc,
-                group_id,
-                include_subgroups=include_subgroups,
-                product=product,
-                offset=0,
-                limit=None,
-            )
+        if not secure_export_url(base_url):
+            raise ValueError("Excel downloads require HTTPS outside loopback")
+        async with tool_activity("export_group_software_versions"), export_slots:
+            async with client.session() as session:
+                report = await group_software_report(
+                    Inventory(session),
+                    group_id,
+                    include_subgroups=include_subgroups,
+                    product=product,
+                    offset=0,
+                    limit=None,
+                )
             content = await to_thread.run_sync(build_software_workbook, report)
             token = exports.save(f"ksc-software-{group_id}.xlsx", content)
-            page_size = DEFAULT_SOFTWARE_REPORT_PAGE_SIZE
-            preview = report.model_copy(
-                update={
-                    "hosts": report.hosts[:page_size],
-                    "next_offset": page_size if report.total_hosts > page_size else None,
-                }
-            )
             return SoftwareReportExport(
                 download_url=urljoin(str(base_url), f"{EXPORT_PATH.lstrip('/')}/{token}"),
                 expires_in_seconds=EXPORT_TTL_SECONDS,
-                report=preview,
+                report=report.first_host_page(),
             )
 
     @mcp.tool(annotations=read_only)
@@ -346,8 +352,12 @@ def create_app(
         return {"status": "ok"}
 
     @app.get(EXPORT_ROUTE)
-    async def download_export(token: str) -> Response:
+    async def download_export(request: Request, token: str) -> Response:
         headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+        if request.headers.get("host") != request.url.netloc or not secure_export_url(request.url):
+            return JSONResponse(
+                {"detail": "Download requires a secure origin"}, 403, headers=headers
+            )
         file = exports.get(token)
         if file is None:
             return JSONResponse({"detail": "Download not found or expired"}, 404, headers=headers)
