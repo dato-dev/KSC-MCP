@@ -1,0 +1,36 @@
+# Возможности KSC Open API 15
+
+Open API принимает JSON по HTTPS, обычно на порту 13299. MCP открывает
+авторизованную сессию на один вызов инструмента и закрывает её по окончании.
+Для выборок используются серверные курсоры с коротким сроком жизни. В ответах
+преобразуются типизированные контейнеры KSC, а ошибки проверяются и по статусу
+HTTP, и по `PxgError`. [Протокол и примеры JSON](https://support.kaspersky.com/help/KSC/15/KSCAPI/index.html)
+
+| Данные | API KSC 15 |
+| --- | --- |
+| Хосты, группы, версия KSC | `HostGroup.FindHosts`, `FindGroups`, `GetHostInfo`, `GetStaticInfo`. [HostGroup](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00519.html) |
+| Оборудование хоста | `SrvView` → `HWInvPCSrvViewName`, привязка по `KLHST_WKS_HOSTNAME`. CPU имеет отдельные поля для частоты, числа ядер и потоков. Значения `dev_xpar2` и `dev_xpar3` зависят от типа устройства. [Поля конфигурации](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00310.html) |
+| Политики | `Policy.GetEffectivePoliciesForGroup` возвращает активные и roaming-политики, влияющие на группу. `KLPOL_INHERITED` показывает наследование. `KLPOL_PROFILE_HST` добавляет наблюдаемые активные профили хоста. [Эффективные политики](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00559_a212d970469eda6f4449e224e845f52e8.html), [активные профили](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00172.html) |
+| Задачи | `HostTasksSrvView` привязывает локальную задачу к хосту и отдаёт её состояние. `GroupTasksSrvView` включает задачи вышестоящих групп и суммарный прогресс. Для определения статуса отдельного узла внутри групповой задачи предусмотрен итератор статусов `Tasks.ResetHostIteratorForTaskStatusEx`. [Локальные задачи](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00323.html), [групповые задачи](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00327.html), [статус на узлах](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00588_a6bcfb502e372e359915334fd90ad3bdb.html) |
+| Уязвимости хоста | `v_vapm_vulnerability` связывает находку с внутренним ID хоста. Для текущих находок фильтр проверяет отсутствие `tmDisappear`. Доступны CVE при наличии, оценка Kaspersky, дата обнаружения и признак назначенного исправления. [Поля VAPM](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00360.html) |
+| Стороннее ПО | `InventoryApi.GetHostInvProducts` возвращает зарегистрированное на хосте ПО с полями `DisplayName` и `DisplayVersion`. [Инвентаризация хоста](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00526_a0f464854ef7836666be83a7fede55279.html) |
+| Управляемые продукты и компоненты | `GetHostProducts` даёт имя продукта и ключ версии, `GetComponentsForProductOnHost` — компоненты. Их версии состоят из четырёх 16-битных частей. [Продукты](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00519_a3462eed9c19e7c832333a09301a044aa.html), [компоненты](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00304.html) |
+
+## Интерпретация данных
+
+- Для Мультифактора можно искать конкретный компонент, например `MULTIFACTOR Logon`.
+  Для RT EDR поиск проверяет варианты написания RT EDR и Solar EDR. Сопоставьте
+  название и издателя с записью в вашем реестре ПО. Источник версии — последняя
+  инвентаризация конкретного хоста. [MULTIFACTOR Logon](https://multifactor.ru/docs/windows-logon-2fa/), [Solar EDR](https://rt-solar.ru/services/edr/documentation/)
+- Пустые результаты по ПО, оборудованию и уязвимостям требуют сверки с датой
+  последней связи Агента администрирования, настройками сбора и доступом к данным.
+  Поиск хостов и групп ограничен текущим экземпляром KSC или указанным
+  виртуальным сервером. [Атрибуты хоста](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00011.html), [область поиска](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00003.html)
+- Список политик группы показывает конфигурацию KSC. Для проверки конкретного
+  хоста сверяйте активный профиль с продуктом, временем последней связи и
+  данными консоли KSC. [Атрибуты политик](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00112.html)
+
+На стенде стоит сверить ответы для одного известного хоста и его группы с
+консолью KSC, включая историческую и текущую находку и точные названия агентов.
+Следующие сценарии для разработки — разбивка версий ПО по группе, хостовые
+статусы групповых задач и отчёт по аппаратному составу парка.

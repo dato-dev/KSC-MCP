@@ -1,0 +1,361 @@
+import re
+from collections.abc import Iterable
+from typing import Any
+
+from pydantic import BaseModel
+
+from .wire import JsonObject, KscError, KscSession, as_count, as_id, as_object, as_rows
+
+HOST_ID = "KLHST_WKS_HOSTNAME"
+HOST_FIELDS = (
+    HOST_ID,
+    "KLHST_WKS_DN",
+    "KLHST_WKS_FQDN",
+    "KLHST_WKS_WINHOSTNAME",
+    "KLHST_WKS_GROUPID",
+    "KLHST_WKS_OS_NAME",
+    "KLHST_WKS_OS_BUILD_NUMBER",
+    "KLHST_WKS_CPU_ARCH",
+    "KLHST_WKS_LAST_NAGENT_CONNECTED",
+    "KLHST_WKS_LAST_INFOUDATE",
+)
+GROUP_FIELDS = ("id", "name", "parentId", "grp_full_name", "hostsNum", "childGroupsNum")
+HARDWARE_FIELDS = (
+    "dev_type",
+    "dev_id",
+    "dev_name",
+    "dev_manuf",
+    "CpuSpeed",
+    "CpuCores",
+    "CpuThreads",
+    "CpuPlatform",
+    "dev_xpar2",
+    "dev_xpar3",
+    "RamType",
+    "BiosVersion",
+)
+POLICY_FIELDS = (
+    "KLPOL_ID",
+    "KLPOL_DN",
+    "KLPOL_PRODUCT",
+    "KLPOL_VERSION",
+    "KLPOL_GROUP_ID",
+    "KLPOL_GROUP_NAME",
+    "KLPOL_ACTIVE",
+    "KLPOL_ROAMING",
+    "KLPOL_INHERITED",
+    "KLPOL_MODIFIED",
+)
+VULNERABILITY_FIELDS = (
+    "nVulnInstId",
+    "VulnerabilityId",
+    "strCVE",
+    "SeverityRating",
+    "LocalizeProductName",
+    "ProductVersion",
+    "DetectionTime",
+    "tmDisappear",
+    "bFixAssigned",
+)
+TASK_FIELDS = ("strTask", "txtDisplayName", "TASK_NAME", "TASKID_PRODUCT_NAME")
+FIND_LIFETIME = 60
+
+
+class Page(BaseModel):
+    items: list[JsonObject]
+    total: int
+    offset: int
+    next_offset: int | None
+
+
+def take_page(items: list[JsonObject], offset: int, total: int) -> Page:
+    next_offset = offset + len(items)
+    return Page(
+        items=items,
+        total=total,
+        offset=offset,
+        next_offset=next_offset if items and next_offset < total else None,
+    )
+
+
+def text_filter(field: str, value: str, *, contains: bool = False) -> str:
+    if not value.strip() or re.search(r"[\x00-\x1f\x7f*?\[\]]", value):
+        raise ValueError("Search values must be nonempty and contain no KSC wildcard characters")
+    escaped = value.replace('"', '""')
+    if contains:
+        escaped = f"*{escaped}*"
+    return f'({field}="{escaped}")'
+
+
+def order_by(*fields: str) -> list[JsonObject]:
+    return [{"type": "params", "value": {"Name": field, "Asc": True}} for field in fields]
+
+
+def select(row: JsonObject, fields: Iterable[str]) -> JsonObject:
+    return {field: row[field] for field in fields if field in row}
+
+
+def page_records(response: JsonObject, key: str, expected: int) -> list[JsonObject]:
+    container = as_object(response.get(key), key)
+    rows = as_rows(container.get("KLCSP_ITERATOR_ARRAY"), key)
+    if len(rows) != expected:
+        raise KscError(f"Unexpected number of records in {key}")
+    return rows
+
+
+class Inventory:
+    def __init__(self, session: KscSession) -> None:
+        self.session = session
+
+    async def find(
+        self,
+        method: str,
+        filter_text: str,
+        fields: tuple[str, ...],
+        sort: str,
+        offset: int,
+        limit: int,
+    ) -> Page:
+        result = await self.session.call(
+            method,
+            wstrFilter=filter_text,
+            vecFieldsToReturn=fields,
+            vecFieldsToOrder=order_by(sort),
+            pParams={"KLGRP_FIND_FROM_CUR_VS_ONLY": True},
+            lMaxLifeTime=FIND_LIFETIME,
+        )
+        total = as_count(result.get("PxgRetVal"), method)
+        if total == 0 and not result.get("strAccessor"):
+            return take_page([], offset, total)
+        accessor = as_id(result.get("strAccessor"), method)
+        try:
+            count = min(limit, total - offset)
+            if count <= 0:
+                return take_page([], offset, total)
+            response = await self.session.call(
+                "ChunkAccessor.GetItemsChunk", strAccessor=accessor, nStart=offset, nCount=count
+            )
+            return take_page(page_records(response, "pChunk", count), offset, total)
+        finally:
+            await self.session.cleanup("ChunkAccessor.Release", {"strAccessor": accessor})
+
+    async def view(
+        self,
+        name: str,
+        fields: tuple[str, ...],
+        *,
+        sort: tuple[str, ...],
+        filter_text: str = "",
+        params: JsonObject | None = None,
+        offset: int = 0,
+        limit: int = 25,
+    ) -> Page:
+        response = await self.session.call(
+            "SrvView.ResetIterator",
+            wstrViewName=name,
+            wstrFilter=filter_text,
+            vecFieldsToReturn=fields,
+            vecFieldsToOrder=order_by(*sort),
+            pParams=params,
+            lifetimeSec=FIND_LIFETIME,
+        )
+        iterator = {"wstrIteratorId": as_id(response.get("wstrIteratorId"), name)}
+        try:
+            count_value = await self.session.result("SrvView.GetRecordCount", **iterator)
+            total = as_count(count_value, name)
+            count = min(limit, total - offset)
+            if count <= 0:
+                return take_page([], offset, total)
+            response = await self.session.call(
+                "SrvView.GetRecordRange", **iterator, nStart=offset, nEnd=offset + count - 1
+            )
+            return take_page(page_records(response, "pRecords", count), offset, total)
+        finally:
+            await self.session.cleanup("SrvView.ReleaseIterator", iterator)
+
+    async def server_info(self) -> JsonObject:
+        method = "HostGroup.GetStaticInfo"
+        result = as_object(await self.session.result(method, pValues=None), method)
+        return select(
+            result,
+            (
+                "KLADMSRV_PRODUCT_NAME",
+                "KLADMSRV_PRODUCT_FULL_VERSION",
+                "KLADMSRV_PRODUCT_VERSION",
+                "KLADMSRV_SERVER_HOSTNAME",
+                "KLADMSRV_GRP_ROOT",
+                "KLADMSRV_IS_VIRTUAL",
+                "KLADMSRV_LINUX_EDITION",
+                "KLADMSRV_NAGENT_RUNNING",
+                "KLSRV_NETSIZE",
+            ),
+        )
+
+    async def hosts(self, query: str | None, group_id: int | None, offset: int, limit: int) -> Page:
+        filters = []
+        if query is not None:
+            matches = [
+                text_filter(field, query, contains=True)
+                for field in ("KLHST_WKS_DN", "KLHST_WKS_FQDN", "KLHST_WKS_WINHOSTNAME")
+            ]
+            filters.append(f"(|{''.join(matches)})")
+        if group_id is not None:
+            filters.append(f"(KLHST_WKS_GROUPID={group_id})")
+        filter_text = f"(&{''.join(filters)})" if filters else f"({HOST_ID})"
+        return await self.find(
+            "HostGroup.FindHosts", filter_text, HOST_FIELDS, HOST_ID, offset, limit
+        )
+
+    async def groups(
+        self, query: str | None, parent_id: int | None, offset: int, limit: int
+    ) -> Page:
+        filters = [text_filter("name", query, contains=True)] if query is not None else []
+        if parent_id is not None:
+            filters.append(f"(parentId={parent_id})")
+        filter_text = f"(&{''.join(filters)})" if filters else "(id)"
+        return await self.find(
+            "HostGroup.FindGroups", filter_text, GROUP_FIELDS, "id", offset, limit
+        )
+
+    async def host(self, host_id: str) -> JsonObject:
+        method = "HostGroup.GetHostInfo"
+        return as_object(
+            await self.session.result(method, strHostName=host_id, pFields2Return=HOST_FIELDS),
+            method,
+        )
+
+    async def hardware(self, host_id: str, offset: int, limit: int) -> Page:
+        return await self.view(
+            "HWInvPCSrvViewName",
+            HARDWARE_FIELDS,
+            sort=("dev_type", "dev_id"),
+            filter_text=text_filter(HOST_ID, host_id),
+            offset=offset,
+            limit=limit,
+        )
+
+    async def policies(self, group_id: int) -> list[JsonObject]:
+        method = "Policy.GetEffectivePoliciesForGroup"
+        rows = as_rows(await self.session.result(method, nGroupId=group_id), method)
+        return [select(row, POLICY_FIELDS) for row in rows]
+
+    async def policy_profiles(self, host_id: str, offset: int, limit: int) -> Page:
+        return await self.view(
+            "KLPOL_PROFILE_HST",
+            ("KLPOL_ID", "KLPOL_DN", "KLSSPOL_PRF_NAME"),
+            filter_text=text_filter(HOST_ID, host_id),
+            sort=("KLPOL_ID", "KLSSPOL_PRF_NAME"),
+            offset=offset,
+            limit=limit,
+        )
+
+    async def host_tasks(self, host_id: str, running_only: bool, offset: int, limit: int) -> Page:
+        return await self.view(
+            "HostTasksSrvView",
+            (*TASK_FIELDS, "nState"),
+            sort=("strTask",),
+            filter_text="(nState=1)" if running_only else "",
+            params={"strHostId": host_id},
+            offset=offset,
+            limit=limit,
+        )
+
+    async def group_tasks(self, group_id: int, offset: int, limit: int) -> Page:
+        return await self.view(
+            "GroupTasksSrvView",
+            (*TASK_FIELDS, "nGroupId", "strGroupName", "nInProgressCount", "nCompletedPercent"),
+            sort=("strTask",),
+            params={"nGroupId": group_id},
+            offset=offset,
+            limit=limit,
+        )
+
+    async def vulnerabilities(
+        self, host_id: str, include_history: bool, offset: int, limit: int
+    ) -> Page:
+        filter_text = text_filter(HOST_ID, host_id)
+        if not include_history:
+            filter_text = f"(&{filter_text}(!(tmDisappear)))"
+        return await self.view(
+            "v_vapm_vulnerability",
+            VULNERABILITY_FIELDS,
+            sort=("nVulnInstId",),
+            filter_text=filter_text,
+            offset=offset,
+            limit=limit,
+        )
+
+    async def software(self, host_id: str, query: str | None, offset: int, limit: int) -> Page:
+        method = "InventoryApi.GetHostInvProducts"
+        result = await self.session.result(method, szwHostId=host_id, pParams=None)
+        entries = as_object(result, method).get("KLEVP_EA_PARAM_1")
+        if isinstance(entries, dict):
+            entries = list(entries.values())
+        rows = as_rows(entries if entries is not None else [], method)
+        names = software_search_terms(query)
+        fields = ("ProductID", "DisplayName", "DisplayVersion", "Publisher", "InstallDate")
+        items = []
+        for row in rows:
+            name = row.get("DisplayName")
+            normalized = normalize(name) if isinstance(name, str) else ""
+            if not names or any(term in normalized for term in names):
+                items.append(select(row, fields))
+        items.sort(key=lambda row: tuple(str(row.get(field, "")).casefold() for field in fields))
+        return take_page(items[offset : offset + limit], offset, len(items))
+
+    async def products(self, host_id: str) -> list[JsonObject]:
+        method = "HostGroup.GetHostProducts"
+        result = as_object(await self.session.result(method, strHostName=host_id), method)
+        products = []
+        fields = ("DisplayName", "InstallTime", "ConnProdVersion", "ConnDisplayName")
+        for product, versions in result.items():
+            for version, value in as_object(versions, method).items():
+                info = as_object(value, method)
+                products.append(
+                    {
+                        "product_id": product,
+                        "version_key": version,
+                        **select(info, fields),
+                    }
+                )
+        return products
+
+    async def components(self, host_id: str, product_id: str, version: str) -> list[JsonObject]:
+        method = "HostGroup.GetComponentsForProductOnHost"
+        result = await self.session.result(
+            method, strHostName=host_id, strProductName=product_id, strProductVersion=version
+        )
+        components = []
+        for row in as_rows(result, method):
+            encoded = row.get("KLHST_PRCST_COMPONENT_VERSION")
+            components.append(
+                {
+                    "name": row.get("KLHST_PRCST_COMPONENT_DN"),
+                    "status": row.get("KLHST_PRCST_COMPONENT_STATUS"),
+                    "version": component_version(encoded),
+                }
+            )
+        return components
+
+
+def normalize(value: str) -> str:
+    return "".join(char for char in value.casefold() if char.isalnum())
+
+
+def software_search_terms(query: str | None) -> tuple[str, ...]:
+    if query is None:
+        return ()
+    term = normalize(query)
+    if not term:
+        raise ValueError("Software search must contain letters or digits")
+    if term in {"multifactor", "мультифактор"}:
+        return ("multifactor", "мультифактор")
+    if term in {"rtedr", "solaredr", "ртедр"}:
+        return ("rtedr", "solaredr", "ртедр")
+    return (term,)
+
+
+def component_version(value: Any) -> str | None:
+    if type(value) is not int:
+        return None
+    return ".".join(str((value >> shift) & 0xFFFF) for shift in (48, 32, 16, 0))
