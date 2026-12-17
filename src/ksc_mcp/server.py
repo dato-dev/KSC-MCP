@@ -3,22 +3,38 @@ from contextlib import asynccontextmanager
 from secrets import compare_digest
 from time import perf_counter
 from typing import Annotated
+from urllib.parse import urljoin
 from uuid import uuid4
 
 import httpx
+from anyio import CapacityLimiter, to_thread
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from loguru import logger
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from .host_card import HostCardResult, build_host_card
 from .inventory import Inventory, Page
 from .logging import configure_logging, elapsed_ms
+from .report_exports import (
+    EXPORT_PATH,
+    EXPORT_PATH_PATTERN,
+    EXPORT_ROUTE,
+    EXPORT_TTL_SECONDS,
+    XLSX_MIME_TYPE,
+    ReportExports,
+)
 from .settings import Settings
-from .software_report import GroupSoftwareReport, ProductSelection, group_software_report
+from .software_report import (
+    DEFAULT_SOFTWARE_REPORT_PAGE_SIZE,
+    GroupSoftwareReport,
+    ProductSelection,
+    group_software_report,
+)
+from .software_workbook import build_software_workbook
 from .wire import JsonObject, KscClient, KscError
 
 EntityId = Annotated[str, Field(min_length=1, max_length=256, strict=True)]
@@ -28,10 +44,25 @@ Offset = Annotated[int, Field(ge=0, le=2_147_483_647, strict=True)]
 Limit = Annotated[int, Field(ge=1, le=100, strict=True)]
 
 
-def register_tools(mcp: FastMCP, client: KscClient) -> None:
+class SoftwareReportExport(BaseModel):
+    download_url: str
+    expires_in_seconds: int
+    report: GroupSoftwareReport
+
+
+def is_export_request(request: Request) -> bool:
+    root = request.scope.get("root_path", "").rstrip("/")
+    path = request.scope["path"]
+    if root and path.startswith(f"{root}/"):
+        path = path.removeprefix(root)
+    return request.method == "GET" and EXPORT_PATH_PATTERN.fullmatch(path) is not None
+
+
+def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> None:
     read_only = ToolAnnotations(
         readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
     )
+    export_slots = CapacityLimiter(2)
 
     @asynccontextmanager
     async def inventory(tool_name: str) -> AsyncGenerator[Inventory]:
@@ -170,7 +201,7 @@ def register_tools(mcp: FastMCP, client: KscClient) -> None:
         product: ProductSelection = "both",
         include_subgroups: bool = True,
         offset: Offset = 0,
-        limit: Limit = 25,
+        limit: Limit = DEFAULT_SOFTWARE_REPORT_PAGE_SIZE,
     ) -> GroupSoftwareReport:
         """Report inventoried Multifactor and RT EDR component versions across a KSC group.
 
@@ -186,6 +217,58 @@ def register_tools(mcp: FastMCP, client: KscClient) -> None:
                 product=product,
                 offset=offset,
                 limit=limit,
+            )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+        )
+    )
+    async def export_group_software_versions(
+        group_id: GroupId,
+        ctx: Context,
+        product: ProductSelection = "both",
+        include_subgroups: bool = True,
+    ) -> SoftwareReportExport:
+        """Create an Excel download for the full group and return a preview from the same scan.
+
+        Share the downloaded file with colleagues. The download link expires after ten minutes.
+        """
+        request = ctx.request_context.request
+        if not isinstance(request, Request):
+            raise ValueError("Excel download links require the MCP HTTP transport")
+        base_url = request.base_url
+        if (
+            base_url.scheme not in ("http", "https")
+            or not base_url.hostname
+            or request.headers.get("host") != base_url.netloc
+            or base_url.username is not None
+            or base_url.query
+            or base_url.fragment
+        ):
+            raise ValueError("The MCP request has an invalid origin for a download link")
+        async with export_slots, inventory("export_group_software_versions") as ksc:
+            report = await group_software_report(
+                ksc,
+                group_id,
+                include_subgroups=include_subgroups,
+                product=product,
+                offset=0,
+                limit=None,
+            )
+            content = await to_thread.run_sync(build_software_workbook, report)
+            token = exports.save(f"ksc-software-{group_id}.xlsx", content)
+            page_size = DEFAULT_SOFTWARE_REPORT_PAGE_SIZE
+            preview = report.model_copy(
+                update={
+                    "hosts": report.hosts[:page_size],
+                    "next_offset": page_size if report.total_hosts > page_size else None,
+                }
+            )
+            return SoftwareReportExport(
+                download_url=urljoin(str(base_url), f"{EXPORT_PATH.lstrip('/')}/{token}"),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+                report=preview,
             )
 
     @mcp.tool(annotations=read_only)
@@ -231,7 +314,8 @@ def create_app(
         follow_redirects=False,
         transport=transport,
     )
-    register_tools(mcp, KscClient(http, settings))
+    exports = ReportExports()
+    register_tools(mcp, KscClient(http, settings), exports)
     mcp_app = mcp.streamable_http_app()
 
     @asynccontextmanager
@@ -246,7 +330,7 @@ def create_app(
     async def authenticate(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        if request.url.path == "/healthz":
+        if request.url.path == "/healthz" or is_export_request(request):
             return await call_next(request)
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() == "bearer" and compare_digest(token.encode(), expected_token):
@@ -261,6 +345,15 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get(EXPORT_ROUTE)
+    async def download_export(token: str) -> Response:
+        headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+        file = exports.get(token)
+        if file is None:
+            return JSONResponse({"detail": "Download not found or expired"}, 404, headers=headers)
+        headers["Content-Disposition"] = f'attachment; filename="{file.filename}"'
+        return Response(file.content, headers=headers, media_type=XLSX_MIME_TYPE)
+
     @app.middleware("http")
     async def log_request(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -268,6 +361,8 @@ def create_app(
         started = perf_counter()
         request_id = uuid4().hex
         route = {"/mcp": "/mcp", "/healthz": "/healthz"}.get(request.url.path, "other")
+        if is_export_request(request):
+            route = EXPORT_ROUTE
         # Generate the correlation ID locally and log only known route names.
         with logger.contextualize(request_id=request_id):
             log = logger.bind(http_method=request.method, route=route)

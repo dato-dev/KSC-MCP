@@ -2,12 +2,13 @@ import json
 import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from io import StringIO
+from io import BytesIO, StringIO
 from typing import Any
 
 import httpx
 import pytest
 from loguru import logger
+from openpyxl import load_workbook
 
 from ksc_mcp.server import create_app
 from ksc_mcp.settings import Settings
@@ -76,8 +77,10 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 15
-        assert all(tool["annotations"]["readOnlyHint"] for tool in tools)
+        assert len(tools) == 16
+        assert [tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]] == [
+            "export_group_software_versions",
+        ]
         search = next(tool for tool in tools if tool["name"] == "search_hosts")
         assert search["inputSchema"]["properties"]["limit"]["maximum"] == 100
         invalid = await rpc(
@@ -89,6 +92,158 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
             },
         )
         assert invalid["isError"]
+
+
+@pytest.mark.anyio
+async def test_excel_export_download_contains_the_same_report_and_all_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr("ksc_mcp.report_exports.monotonic", lambda: now)
+    hosts = [
+        {
+            "KLHST_WKS_HOSTNAME": f"host-{i:02d}",
+            "KLHST_WKS_GROUPID": 7 if i == 0 else 8,
+            "grp_full_name": "Managed/Servers" if i == 0 else "Managed/Servers/SQL",
+        }
+        for i in range(27)
+    ]
+    inventory_calls = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "HostGroup.GetGroupInfoEx":
+                body = {"PxgRetVal": {"grp_full_name": "Managed/Servers"}}
+            case "HostGroup.FindHosts":
+                assert payload["wstrFilter"] == "(|(KLHST_WKS_GROUPID=7)(KLHST_WKS_GROUPID_GP=7))"
+                body = {"strAccessor": "host-search", "PxgRetVal": len(hosts)}
+            case "ChunkAccessor.GetItemsChunk":
+                body = {
+                    "pChunk": {
+                        "KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row} for row in hosts]
+                    }
+                }
+            case "InventoryApi.GetHostInvProducts":
+                host_id = payload["szwHostId"]
+                inventory_calls.append(host_id)
+                if host_id == "host-02":
+                    return httpx.Response(403)
+                software = {
+                    "host-00": [
+                        {"DisplayName": "=MULTIFACTOR Logon", "DisplayVersion": "001.10"},
+                        {"DisplayName": "MULTIFACTOR Logon", "DisplayVersion": "{=1+1}"},
+                    ],
+                    "host-01": [{"DisplayName": "Other software", "DisplayVersion": "1.2"}],
+                    "host-26": [{"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"}],
+                }
+                body = {"PxgRetVal": {"KLEVP_EA_PARAM_1": software.get(host_id, [])}}
+            case "Session.EndSession" | "ChunkAccessor.Release":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method: {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "export_group_software_versions",
+                "arguments": {"group_id": 7},
+            },
+        )
+        exported = result["structuredContent"]
+        response = await client.get(exported["download_url"])
+        invalid_url = exported["download_url"].rsplit("/", 1)[0] + "/" + "0" * 64
+        assert (await client.get(invalid_url)).status_code == 404
+        now += exported["expires_in_seconds"]
+        expired = await client.get(exported["download_url"])
+        assert expired.status_code == 404
+        assert expired.headers["Cache-Control"] == "no-store"
+
+    assert response.status_code == 200
+    assert exported["expires_in_seconds"] == 600
+    assert response.headers["Content-Type"] == (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    assert response.headers["Content-Disposition"] == 'attachment; filename="ksc-software-7.xlsx"'
+    assert response.headers["Cache-Control"] == "no-store"
+    assert len(inventory_calls) == len(set(inventory_calls)) == 27
+    report = exported["report"]
+    assert len(report["hosts"]) == 25
+    assert report["next_offset"] == 25
+
+    workbook = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert workbook.sheetnames == ["Сводка по версиям", "Хосты"]
+        summary = list(workbook["Сводка по версиям"].values)
+        metadata = {row[0]: row[1] for row in summary if row[0] is not None}
+        assert metadata["Путь группы"] == report["group_path"]
+        assert metadata["Вложенные группы"] == "Да"
+        assert metadata["Всего хостов"] == report["total_hosts"] == 27
+        assert ("Мультифактор", 1, 2, 23, 1) in summary
+        assert ("RT EDR", 1, 2, 23, 1) in summary
+        assert all(
+            (
+                {"multifactor": "Мультифактор", "rt_edr": "RT EDR"}[row["product"]],
+                row["component"],
+                row["version"],
+                row["host_count"],
+                None,
+            )
+            in summary
+            for row in report["versions"]
+        )
+        details = list(workbook["Хосты"].iter_rows(min_row=2))
+        assert len(details) == 55
+        assert any(
+            row[0].value == "host-26" and row[8].value == "Solar EDR Agent" for row in details
+        )
+        assert any(
+            row[0].value == "host-26" and row[4].value == "Managed/Servers/SQL" for row in details
+        )
+        assert {row[7].value for row in details} == {
+            "Найдено",
+            "Без совпадений",
+            "Нет данных",
+            "Ошибка запроса",
+        }
+        name, version = next(
+            (row[8], row[9]) for row in details if row[8].value == "=MULTIFACTOR Logon"
+        )
+        assert (name.value, name.data_type, version.value, version.data_type) == (
+            "=MULTIFACTOR Logon",
+            "s",
+            "001.10",
+            "s",
+        )
+        formula_like = next(row[9] for row in details if row[9].value == "{=1+1}")
+        assert formula_like.data_type == "s"
+    finally:
+        workbook.close()
+
+
+@pytest.mark.anyio
+async def test_excel_export_rejects_an_origin_with_http_user_info() -> None:
+    def reject_backend(_: httpx.Request) -> httpx.Response:
+        pytest.fail("An invalid export origin must not contact KSC")
+
+    async with mcp_client(reject_backend) as client:
+        response = await client.post(
+            "/mcp",
+            headers={**HEADERS, "Host": "localhost:@untrusted.example"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "export_group_software_versions", "arguments": {"group_id": 7}},
+            },
+        )
+    assert response.status_code == 421 or response.json()["result"]["isError"]
 
 
 @pytest.mark.anyio

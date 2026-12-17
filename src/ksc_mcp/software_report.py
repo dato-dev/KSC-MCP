@@ -13,6 +13,7 @@ ProductSelection = Literal["both", "multifactor", "rt_edr"]
 InventoryStatus = Literal["found", "not_found", "no_data", "error"]
 INVENTORY_STATUSES: tuple[InventoryStatus, ...] = ("found", "not_found", "no_data", "error")
 MAX_CONCURRENT_INVENTORY_REQUESTS = 8
+DEFAULT_SOFTWARE_REPORT_PAGE_SIZE = 25
 
 
 class ProductInventory(BaseModel):
@@ -77,7 +78,7 @@ async def group_software_report(
     include_subgroups: bool,
     product: ProductSelection,
     offset: int,
-    limit: int,
+    limit: int | None,
 ) -> GroupSoftwareReport:
     group = await inventory.group(group_id)
     group_path = group.get(GROUP_PATH)
@@ -113,7 +114,7 @@ async def group_software_report(
                         for match in result.matches
                     }
                 )
-            if offset <= index < offset + limit:
+            if index >= offset and (limit is None or index < offset + limit):
                 details.append(
                     HostSoftware(
                         host_id=host_id,
