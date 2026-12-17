@@ -14,6 +14,7 @@ class HostIdentity(BaseModel):
     host_id: str
     display_name: str | None = None
     fqdn: str | None = None
+    dns_name: str | None = None
     netbios_name: str | None = None
     group_id: int | None = None
     operating_system: str | None = None
@@ -26,6 +27,7 @@ class HostIdentity(BaseModel):
             host_id=as_id(row.get(HOST_ID), "HostGroup.FindHosts"),
             display_name=row.get("KLHST_WKS_DN"),
             fqdn=row.get("KLHST_WKS_FQDN"),
+            dns_name=row.get("KLHST_WKS_DNSNAME"),
             netbios_name=row.get("KLHST_WKS_WINHOSTNAME"),
             group_id=row.get("KLHST_WKS_GROUPID"),
             operating_system=row.get("KLHST_WKS_OS_NAME"),
@@ -38,7 +40,7 @@ class HostCard(BaseModel):
     host: HostIdentity
     group: JsonObject | None
     managed_products: list[JsonObject] | None
-    agent_versions: dict[str, list[JsonObject]] | None
+    third_party_software_versions: dict[str, list[JsonObject]] | None
     effective_policies: list[JsonObject] | None
     active_policy_profiles: Page | None
     running_local_tasks: Page | None
@@ -52,12 +54,22 @@ class HostCardResult(BaseModel):
     card: HostCard | None = None
     candidates: list[HostIdentity] = []
     total_matches: int
+    next_candidate_offset: int | None = None
 
 
 async def build_host_card(
-    inventory: Inventory, query: str, include_hardware: bool, include_vulnerabilities: bool
+    inventory: Inventory,
+    query: str,
+    *,
+    include_hardware: bool,
+    include_vulnerabilities: bool,
+    candidate_offset: int,
 ) -> HostCardResult:
-    matches = await inventory.exact_hosts(query.strip(), CARD_PAGE_SIZE)
+    query = query.strip()
+    matches = await inventory.exact_hosts(query, candidate_offset, CARD_PAGE_SIZE)
+    if matches.total == 1 and not matches.items:
+        # A later candidate page can disappear between searches.
+        matches = await inventory.exact_hosts(query, 0, CARD_PAGE_SIZE)
     if matches.total == 0:
         return HostCardResult(status="not_found", total_matches=0)
     if matches.total > 1:
@@ -65,6 +77,7 @@ async def build_host_card(
             status="ambiguous",
             candidates=[HostIdentity.from_ksc(row) for row in matches.items],
             total_matches=matches.total,
+            next_candidate_offset=matches.next_offset,
         )
 
     host = HostIdentity.from_ksc(matches.items[0])
@@ -90,14 +103,14 @@ async def build_host_card(
 
     host_id = host.host_id
     products = await read("managed_products", inventory.products(host_id))
-    software = await read("agent_versions", inventory.software_inventory(host_id))
+    software = await read("third_party_software_versions", inventory.software_inventory(host_id))
     versions = (
         {name: filter_software(software, name) for name in ("multifactor", "rt_edr")}
         if software
         else None
     )
     if software == []:
-        unavailable.append("agent_versions")
+        unavailable.append("third_party_software_versions")
 
     profiles = await read(
         "active_policy_profiles", inventory.policy_profiles(host_id, 0, CARD_PAGE_SIZE)
@@ -121,7 +134,7 @@ async def build_host_card(
             host=host,
             group=group,
             managed_products=products,
-            agent_versions=versions,
+            third_party_software_versions=versions,
             effective_policies=policies,
             active_policy_profiles=profiles,
             running_local_tasks=tasks,

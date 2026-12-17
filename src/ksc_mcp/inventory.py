@@ -7,12 +7,10 @@ from pydantic import BaseModel
 from .wire import JsonObject, KscError, KscSession, as_count, as_id, as_object, as_rows
 
 HOST_ID = "KLHST_WKS_HOSTNAME"
-HOST_NAMES = ("KLHST_WKS_DN", "KLHST_WKS_FQDN", "KLHST_WKS_WINHOSTNAME")
+HOST_NAMES = ("KLHST_WKS_DN", "KLHST_WKS_FQDN", "KLHST_WKS_WINHOSTNAME", "KLHST_WKS_DNSNAME")
 HOST_FIELDS = (
     HOST_ID,
-    "KLHST_WKS_DN",
-    "KLHST_WKS_FQDN",
-    "KLHST_WKS_WINHOSTNAME",
+    *HOST_NAMES,
     "KLHST_WKS_GROUPID",
     "KLHST_WKS_OS_NAME",
     "KLHST_WKS_OS_BUILD_NUMBER",
@@ -205,10 +203,10 @@ class Inventory:
             "HostGroup.FindHosts", filter_text, HOST_FIELDS, HOST_ID, offset, limit
         )
 
-    async def exact_hosts(self, query: str, limit: int) -> Page:
+    async def exact_hosts(self, query: str, offset: int, limit: int) -> Page:
         filters = [text_filter(field, query) for field in (HOST_ID, *HOST_NAMES)]
         return await self.find(
-            "HostGroup.FindHosts", f"(|{''.join(filters)})", HOST_FIELDS, HOST_ID, 0, limit
+            "HostGroup.FindHosts", f"(|{''.join(filters)})", HOST_FIELDS, HOST_ID, offset, limit
         )
 
     async def groups(
@@ -266,7 +264,7 @@ class Inventory:
             "HostTasksSrvView",
             (*TASK_FIELDS, "nState"),
             sort=("strTask",),
-            filter_text="(nState=1)" if running_only else "",
+            filter_text="(nState & 2 = 2)" if running_only else "",
             params={"strHostId": host_id},
             offset=offset,
             limit=limit,

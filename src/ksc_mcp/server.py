@@ -94,15 +94,24 @@ def register_tools(mcp: FastMCP, client: KscClient) -> None:
         query: EntityId,
         include_hardware: bool = False,
         include_vulnerabilities: bool = False,
+        candidate_offset: Offset = 0,
     ) -> HostCardResult:
         """Get a host overview using its exact name, FQDN or KSC host ID.
 
-        If ambiguous, ask the user to choose a candidate and retry with its host_id.
-        The card includes KSC agent versions, effective group policies, host policy profiles and
-        running local tasks. Request hardware or current vulnerabilities with the optional flags.
+        If ambiguous, ask the user to choose a candidate and retry with its host_id. Pass
+        next_candidate_offset as candidate_offset to see more exact matches for the same query.
+        Managed product versions include the KSC Network Agent. Multifactor and RT EDR come from
+        software inventory. The card includes group policies, host profiles and running local tasks.
+        Request hardware or current vulnerabilities with the optional flags.
         """
         async with inventory("get_host_card") as ksc:
-            return await build_host_card(ksc, query, include_hardware, include_vulnerabilities)
+            return await build_host_card(
+                ksc,
+                query,
+                include_hardware=include_hardware,
+                include_vulnerabilities=include_vulnerabilities,
+                candidate_offset=candidate_offset,
+            )
 
     @mcp.tool(annotations=read_only)
     async def list_host_hardware(host_id: EntityId, offset: Offset = 0, limit: Limit = 25) -> Page:

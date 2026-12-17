@@ -173,7 +173,7 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
                 view = payload["wstrViewName"]
                 assert view in ("KLPOL_PROFILE_HST", "HostTasksSrvView")
                 if view == "HostTasksSrvView":
-                    assert payload["wstrFilter"] == "(nState=1)"
+                    assert payload["wstrFilter"] == "(nState & 2 = 2)"
                 body = {"wstrIteratorId": view}
             case "SrvView.GetRecordCount":
                 body = {"PxgRetVal": 1}
@@ -181,7 +181,7 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
                 row = (
                     {"KLSSPOL_PRF_NAME": "Server profile"}
                     if payload["wstrIteratorId"] == "KLPOL_PROFILE_HST"
-                    else {"txtDisplayName": "Scan", "nState": 1}
+                    else {"txtDisplayName": "Scan", "nState": 2}
                 )
                 body = {"pRecords": {"KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row}]}}
             case "Session.EndSession" | "ChunkAccessor.Release" | "SrvView.ReleaseIterator":
@@ -208,8 +208,8 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
     assert card["host"]["last_agent_connection"] == "2026-12-17T17:00:00Z"
     assert card["group"]["grp_full_name"] == "Managed/Servers"
     assert card["managed_products"][0]["ConnProdVersion"] == "15.0.0.12912"
-    assert card["agent_versions"]["multifactor"][0]["DisplayVersion"] == "1.5.1"
-    assert card["agent_versions"]["rt_edr"][0]["DisplayVersion"] == "2.1"
+    assert card["third_party_software_versions"]["multifactor"][0]["DisplayVersion"] == "1.5.1"
+    assert card["third_party_software_versions"]["rt_edr"][0]["DisplayVersion"] == "2.1"
     assert card["effective_policies"][0]["KLPOL_INHERITED"]
     assert card["active_policy_profiles"]["items"][0]["KLSSPOL_PRF_NAME"] == "Server profile"
     assert card["running_local_tasks"]["items"][0]["txtDisplayName"] == "Scan"
@@ -218,35 +218,38 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("records", "status"),
-    [
-        ([], "not_found"),
-        (
-            [
-                {"KLHST_WKS_HOSTNAME": "id-a", "KLHST_WKS_FQDN": "srv-01.a.example.org"},
-                {"KLHST_WKS_HOSTNAME": "id-b", "KLHST_WKS_FQDN": "srv-01.b.example.org"},
-            ],
-            "ambiguous",
-        ),
-    ],
+    ("record_count", "status"), [(0, "not_found"), (2, "ambiguous"), (26, "ambiguous")]
 )
 async def test_host_card_does_not_choose_between_multiple_hosts(
-    records: list[dict[str, str]], status: str
+    record_count: int, status: str
 ) -> None:
+    records = [
+        {
+            "KLHST_WKS_HOSTNAME": f"id-{i:02d}",
+            "KLHST_WKS_FQDN": f"srv-01.group-{i}.example.org",
+            "KLHST_WKS_DNSNAME": "srv-01",
+        }
+        for i in range(record_count)
+    ]
+
     def backend(request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content)
         match method:
             case "Session.StartSession":
                 body = {"PxgRetVal": "abc"}
             case "HostGroup.FindHosts":
+                assert '(KLHST_WKS_DNSNAME="srv-01")' in payload["wstrFilter"]
                 body = {"PxgRetVal": len(records)}
                 if records:
                     body["strAccessor"] = "host-search"
             case "ChunkAccessor.GetItemsChunk":
+                start = payload["nStart"]
+                stop = start + payload["nCount"]
                 body = {
                     "pChunk": {
                         "KLCSP_ITERATOR_ARRAY": [
-                            {"type": "params", "value": row} for row in records
+                            {"type": "params", "value": row} for row in records[start:stop]
                         ]
                     }
                 }
@@ -266,13 +269,27 @@ async def test_host_card_does_not_choose_between_multiple_hosts(
             },
         )
 
-    report = result["structuredContent"]
-    assert report["status"] == status
-    assert report["card"] is None
-    assert report["total_matches"] == len(records)
-    assert [row["host_id"] for row in report["candidates"]] == [
-        row["KLHST_WKS_HOSTNAME"] for row in records
-    ]
+        report = result["structuredContent"]
+        assert report["status"] == status
+        assert report["card"] is None
+        assert report["total_matches"] == len(records)
+        assert [row["host_id"] for row in report["candidates"]] == [
+            row["KLHST_WKS_HOSTNAME"] for row in records[:25]
+        ]
+        if record_count == 26:
+            assert report["next_candidate_offset"] == 25
+            second = await rpc(
+                client,
+                "tools/call",
+                {
+                    "name": "get_host_card",
+                    "arguments": {"query": "srv-01", "candidate_offset": 25},
+                },
+            )
+            assert second["structuredContent"]["candidates"][0]["host_id"] == "id-25"
+            assert second["structuredContent"]["next_candidate_offset"] is None
+        else:
+            assert report["next_candidate_offset"] is None
 
 
 @pytest.mark.anyio
@@ -346,8 +363,11 @@ async def test_host_card_preserves_available_data_when_a_section_fails() -> None
     assert card["group"]["name"] == "Servers"
     assert card["effective_policies"] is None
     assert card["active_policy_profiles"]["items"] == []
-    assert card["agent_versions"] is None
-    assert set(card["unavailable_sections"]) == {"effective_policies", "agent_versions"}
+    assert card["third_party_software_versions"] is None
+    assert set(card["unavailable_sections"]) == {
+        "effective_policies",
+        "third_party_software_versions",
+    }
     assert card["hardware"]["items"] == [{"dev_name": "Processor"}]
     assert card["current_vulnerabilities"]["items"] == [{"strCVE": "CVE-2026-1234"}]
 
