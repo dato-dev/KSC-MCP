@@ -1,5 +1,6 @@
 import re
-from collections.abc import Iterable
+from collections.abc import AsyncGenerator, Iterable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from pydantic import BaseModel
@@ -7,11 +8,12 @@ from pydantic import BaseModel
 from .wire import JsonObject, KscError, KscSession, as_count, as_id, as_object, as_rows
 
 HOST_ID = "KLHST_WKS_HOSTNAME"
+HOST_GROUP_ID = "KLHST_WKS_GROUPID"
 HOST_NAMES = ("KLHST_WKS_DN", "KLHST_WKS_FQDN", "KLHST_WKS_WINHOSTNAME", "KLHST_WKS_DNSNAME")
 HOST_FIELDS = (
     HOST_ID,
     *HOST_NAMES,
-    "KLHST_WKS_GROUPID",
+    HOST_GROUP_ID,
     "KLHST_WKS_OS_NAME",
     "KLHST_WKS_OS_BUILD_NUMBER",
     "KLHST_WKS_CPU_ARCH",
@@ -59,6 +61,7 @@ VULNERABILITY_FIELDS = (
 TASK_FIELDS = ("strTask", "txtDisplayName", "TASK_NAME", "TASKID_PRODUCT_NAME")
 SOFTWARE_FIELDS = ("ProductID", "DisplayName", "DisplayVersion", "Publisher", "InstallDate")
 FIND_LIFETIME = 60
+HOST_CHUNK_SIZE = 100
 
 
 class Page(BaseModel):
@@ -116,6 +119,17 @@ class Inventory:
         offset: int,
         limit: int,
     ) -> Page:
+        async with self.search(method, filter_text, fields, sort) as (accessor, total):
+            count = min(limit, total - offset)
+            if accessor is None or count <= 0:
+                return take_page([], offset, total)
+            rows = await self.search_chunk(accessor, offset, count)
+            return take_page(rows, offset, total)
+
+    @asynccontextmanager
+    async def search(
+        self, method: str, filter_text: str, fields: tuple[str, ...], sort: str
+    ) -> AsyncGenerator[tuple[str | None, int]]:
         result = await self.session.call(
             method,
             wstrFilter=filter_text,
@@ -126,18 +140,19 @@ class Inventory:
         )
         total = as_count(result.get("PxgRetVal"), method)
         if total == 0 and not result.get("strAccessor"):
-            return take_page([], offset, total)
+            yield None, total
+            return
         accessor = as_id(result.get("strAccessor"), method)
         try:
-            count = min(limit, total - offset)
-            if count <= 0:
-                return take_page([], offset, total)
-            response = await self.session.call(
-                "ChunkAccessor.GetItemsChunk", strAccessor=accessor, nStart=offset, nCount=count
-            )
-            return take_page(page_records(response, "pChunk", count), offset, total)
+            yield accessor, total
         finally:
             await self.session.cleanup("ChunkAccessor.Release", {"strAccessor": accessor})
+
+    async def search_chunk(self, accessor: str, offset: int, count: int) -> list[JsonObject]:
+        response = await self.session.call(
+            "ChunkAccessor.GetItemsChunk", strAccessor=accessor, nStart=offset, nCount=count
+        )
+        return page_records(response, "pChunk", count)
 
     async def view(
         self,
@@ -197,7 +212,7 @@ class Inventory:
             matches = [text_filter(field, query, contains=True) for field in HOST_NAMES]
             filters.append(f"(|{''.join(matches)})")
         if group_id is not None:
-            filters.append(f"(KLHST_WKS_GROUPID={group_id})")
+            filters.append(f"({HOST_GROUP_ID}={group_id})")
         filter_text = f"(&{''.join(filters)})" if filters else f"({HOST_ID})"
         return await self.find(
             "HostGroup.FindHosts", filter_text, HOST_FIELDS, HOST_ID, offset, limit
@@ -208,6 +223,28 @@ class Inventory:
         return await self.find(
             "HostGroup.FindHosts", f"(|{''.join(filters)})", HOST_FIELDS, HOST_ID, offset, limit
         )
+
+    async def group_hosts(self, group_id: int, include_subgroups: bool) -> list[JsonObject]:
+        filter_text = f"({HOST_GROUP_ID}={group_id})"
+        if include_subgroups:
+            filter_text = f"(|{filter_text}(KLHST_WKS_GROUPID_GP={group_id}))"
+        fields = (
+            HOST_ID,
+            HOST_GROUP_ID,
+            "KLHST_WKS_DN",
+            "KLHST_WKS_FQDN",
+            "KLHST_WKS_LAST_NAGENT_CONNECTED",
+        )
+        rows = []
+        async with self.search("HostGroup.FindHosts", filter_text, fields, HOST_ID) as (
+            accessor,
+            total,
+        ):
+            if accessor is not None:
+                for start in range(0, total, HOST_CHUNK_SIZE):
+                    count = min(HOST_CHUNK_SIZE, total - start)
+                    rows.extend(await self.search_chunk(accessor, start, count))
+        return rows
 
     async def groups(
         self, query: str | None, parent_id: int | None, offset: int, limit: int
@@ -302,6 +339,8 @@ class Inventory:
     async def software_inventory(self, host_id: str) -> list[JsonObject]:
         method = "InventoryApi.GetHostInvProducts"
         result = await self.session.result(method, szwHostId=host_id, pParams=None)
+        if result is None:
+            return []
         entries = as_object(result, method).get("KLEVP_EA_PARAM_1")
         if isinstance(entries, dict):
             entries = list(entries.values())

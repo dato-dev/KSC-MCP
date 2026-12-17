@@ -18,6 +18,7 @@ from .host_card import HostCardResult, build_host_card
 from .inventory import Inventory, Page
 from .logging import configure_logging, elapsed_ms
 from .settings import Settings
+from .software_report import GroupSoftwareReport, ProductSelection, group_software_report
 from .wire import JsonObject, KscClient, KscError
 
 EntityId = Annotated[str, Field(min_length=1, max_length=256, strict=True)]
@@ -162,6 +163,30 @@ def register_tools(mcp: FastMCP, client: KscClient) -> None:
         """List inventoried app versions. Search by name, e.g. Multifactor or RT EDR."""
         async with inventory("list_host_software") as ksc:
             return await ksc.software(host_id, query, offset, limit)
+
+    @mcp.tool(annotations=read_only)
+    async def report_group_software_versions(
+        group_id: GroupId,
+        product: ProductSelection = "both",
+        include_subgroups: bool = True,
+        offset: Offset = 0,
+        limit: Limit = 25,
+    ) -> GroupSoftwareReport:
+        """Report inventoried Multifactor and RT EDR component versions across a KSC group.
+
+        Find group_id with list_groups. By default include descendant groups and both products.
+        Set product to multifactor or rt_edr to report one family.
+        Only host details are paginated. Coverage and version counts cover the full scope.
+        """
+        async with inventory("report_group_software_versions") as ksc:
+            return await group_software_report(
+                ksc,
+                group_id,
+                include_subgroups=include_subgroups,
+                product=product,
+                offset=offset,
+                limit=limit,
+            )
 
     @mcp.tool(annotations=read_only)
     async def list_host_ksc_products(host_id: EntityId) -> list[JsonObject]:

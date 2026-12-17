@@ -76,7 +76,7 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 14
+        assert len(tools) == 15
         assert all(tool["annotations"]["readOnlyHint"] for tool in tools)
         search = next(tool for tool in tools if tool["name"] == "search_hosts")
         assert search["inputSchema"]["properties"]["limit"]["maximum"] == 100
@@ -89,6 +89,201 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
             },
         )
         assert invalid["isError"]
+
+
+@pytest.mark.anyio
+async def test_group_software_report_counts_all_hosts_and_keeps_inventory_states() -> None:
+    hosts = [
+        {"KLHST_WKS_HOSTNAME": name, "KLHST_WKS_GROUPID": group_id}
+        for name, group_id in [("a", 7), ("b", 8), ("c", 8), ("d", 8)]
+    ]
+    app = {"DisplayName": "MULTIFACTOR Logon", "DisplayVersion": "1.5.1"}
+    software = {
+        "a": [app, app, {**app, "DisplayVersion": "1.4.0"}],
+        "b": [app, {"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"}],
+        "c": [],
+    }
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "HostGroup.GetGroupInfoEx":
+                group_path = {7: "Managed/Servers", 8: "Managed/Servers/SQL"}[payload["nGroupId"]]
+                body = {"PxgRetVal": {"grp_full_name": group_path}}
+            case "HostGroup.FindHosts":
+                assert payload["wstrFilter"] == "(|(KLHST_WKS_GROUPID=7)(KLHST_WKS_GROUPID_GP=7))"
+                body = {"strAccessor": "host-search", "PxgRetVal": 4}
+            case "ChunkAccessor.GetItemsChunk":
+                offset, count = payload["nStart"], payload["nCount"]
+                body = {
+                    "pChunk": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {"type": "params", "value": row}
+                            for row in hosts[offset : offset + count]
+                        ]
+                    }
+                }
+            case "InventoryApi.GetHostInvProducts":
+                host_id = payload["szwHostId"]
+                if host_id == "d":
+                    return httpx.Response(200, json={"PxgError": {"code": 123, "message": "Error"}})
+                body = {
+                    "PxgRetVal": {
+                        "KLEVP_EA_PARAM_1": [
+                            {"type": "params", "value": row} for row in software[host_id]
+                        ]
+                    }
+                }
+            case "Session.EndSession" | "ChunkAccessor.Release":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method: {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_software_versions",
+                "arguments": {"group_id": 7, "limit": 1},
+            },
+        )
+        later = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_software_versions",
+                "arguments": {"group_id": 7, "offset": 1, "limit": 3},
+            },
+        )
+
+    report = result["structuredContent"]
+    assert report["group_path"] == "Managed/Servers"
+    assert report["total_hosts"] == 4
+    assert report["next_offset"] == 1
+    assert report["coverage"] == {
+        "multifactor": {"found": 2, "not_found": 0, "no_data": 1, "error": 1},
+        "rt_edr": {"found": 1, "not_found": 1, "no_data": 1, "error": 1},
+    }
+    assert report["versions"] == [
+        {
+            "product": "multifactor",
+            "component": "MULTIFACTOR Logon",
+            "version": "1.4.0",
+            "host_count": 1,
+        },
+        {
+            "product": "multifactor",
+            "component": "MULTIFACTOR Logon",
+            "version": "1.5.1",
+            "host_count": 2,
+        },
+        {"product": "rt_edr", "component": "Solar EDR Agent", "version": "2.1", "host_count": 1},
+    ]
+    assert report["hosts"][0]["products"]["rt_edr"]["status"] == "not_found"
+    assert len(report["hosts"][0]["products"]["multifactor"]["matches"]) == 3
+    assert len(report["hosts"]) == 1
+    second_page = later["structuredContent"]
+    assert second_page["coverage"] == report["coverage"]
+    assert second_page["versions"] == report["versions"]
+    assert second_page["next_offset"] is None
+    assert [row["group_path"] for row in second_page["hosts"]] == ["Managed/Servers/SQL"] * 3
+    assert [row["products"]["rt_edr"]["status"] for row in second_page["hosts"]] == [
+        "found",
+        "no_data",
+        "error",
+    ]
+
+
+@pytest.mark.anyio
+async def test_group_software_report_can_limit_scope_and_scan_past_one_ksc_chunk() -> None:
+    seen_inventory = set()
+    chunks = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "HostGroup.GetGroupInfoEx":
+                body = {"PxgRetVal": {"grp_full_name": "Managed/Servers"}}
+            case "HostGroup.FindHosts":
+                assert payload["wstrFilter"] == "(KLHST_WKS_GROUPID=7)"
+                body = {"strAccessor": "host-search", "PxgRetVal": 103}
+            case "ChunkAccessor.GetItemsChunk":
+                offset, count = payload["nStart"], payload["nCount"]
+                chunks.append((offset, count))
+                body = {
+                    "pChunk": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {
+                                "type": "params",
+                                "value": {
+                                    "KLHST_WKS_HOSTNAME": f"host-{i:03d}",
+                                    "KLHST_WKS_GROUPID": 7,
+                                },
+                            }
+                            for i in range(offset, offset + count)
+                        ]
+                    }
+                }
+            case "InventoryApi.GetHostInvProducts":
+                host = payload["szwHostId"]
+                seen_inventory.add(host)
+                body = {"PxgRetVal": None}
+                if host == "host-102":
+                    body = {
+                        "PxgRetVal": {
+                            "KLEVP_EA_PARAM_1": {
+                                "item-1": {
+                                    "type": "params",
+                                    "value": {"DisplayName": "Solar EDR Agent"},
+                                },
+                                "item-2": {
+                                    "type": "params",
+                                    "value": {"DisplayName": "MULTIFACTOR Logon"},
+                                },
+                            }
+                        }
+                    }
+            case "Session.EndSession" | "ChunkAccessor.Release":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method: {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_software_versions",
+                "arguments": {
+                    "group_id": 7,
+                    "product": "rt_edr",
+                    "include_subgroups": False,
+                    "offset": 102,
+                    "limit": 1,
+                },
+            },
+        )
+
+    report = result["structuredContent"]
+    assert chunks == [(0, 100), (100, 3)]
+    assert len(seen_inventory) == report["total_hosts"] == 103
+    assert report["coverage"] == {
+        "rt_edr": {"found": 1, "not_found": 0, "no_data": 102, "error": 0},
+    }
+    assert report["hosts"][0]["host_id"] == "host-102"
+    assert report["next_offset"] is None
+    assert report["versions"] == [
+        {"product": "rt_edr", "component": "Solar EDR Agent", "version": None, "host_count": 1},
+    ]
 
 
 @pytest.mark.anyio
