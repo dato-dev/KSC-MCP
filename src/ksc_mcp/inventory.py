@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from .wire import JsonObject, KscError, KscSession, as_count, as_id, as_object, as_rows
 
 HOST_ID = "KLHST_WKS_HOSTNAME"
+HOST_NAMES = ("KLHST_WKS_DN", "KLHST_WKS_FQDN", "KLHST_WKS_WINHOSTNAME")
 HOST_FIELDS = (
     HOST_ID,
     "KLHST_WKS_DN",
@@ -58,6 +59,7 @@ VULNERABILITY_FIELDS = (
     "bFixAssigned",
 )
 TASK_FIELDS = ("strTask", "txtDisplayName", "TASK_NAME", "TASKID_PRODUCT_NAME")
+SOFTWARE_FIELDS = ("ProductID", "DisplayName", "DisplayVersion", "Publisher", "InstallDate")
 FIND_LIFETIME = 60
 
 
@@ -194,16 +196,19 @@ class Inventory:
     async def hosts(self, query: str | None, group_id: int | None, offset: int, limit: int) -> Page:
         filters = []
         if query is not None:
-            matches = [
-                text_filter(field, query, contains=True)
-                for field in ("KLHST_WKS_DN", "KLHST_WKS_FQDN", "KLHST_WKS_WINHOSTNAME")
-            ]
+            matches = [text_filter(field, query, contains=True) for field in HOST_NAMES]
             filters.append(f"(|{''.join(matches)})")
         if group_id is not None:
             filters.append(f"(KLHST_WKS_GROUPID={group_id})")
         filter_text = f"(&{''.join(filters)})" if filters else f"({HOST_ID})"
         return await self.find(
             "HostGroup.FindHosts", filter_text, HOST_FIELDS, HOST_ID, offset, limit
+        )
+
+    async def exact_hosts(self, query: str, limit: int) -> Page:
+        filters = [text_filter(field, query) for field in (HOST_ID, *HOST_NAMES)]
+        return await self.find(
+            "HostGroup.FindHosts", f"(|{''.join(filters)})", HOST_FIELDS, HOST_ID, 0, limit
         )
 
     async def groups(
@@ -223,6 +228,13 @@ class Inventory:
             await self.session.result(method, strHostName=host_id, pFields2Return=HOST_FIELDS),
             method,
         )
+
+    async def group(self, group_id: int) -> JsonObject:
+        method = "HostGroup.GetGroupInfoEx"
+        result = await self.session.result(
+            method, nGroupId=group_id, pArrAttributes=("id", "name", "grp_full_name")
+        )
+        return as_object(result, method)
 
     async def hardware(self, host_id: str, offset: int, limit: int) -> Page:
         return await self.view(
@@ -286,22 +298,21 @@ class Inventory:
         )
 
     async def software(self, host_id: str, query: str | None, offset: int, limit: int) -> Page:
+        items = filter_software(await self.software_inventory(host_id), query)
+        return take_page(items[offset : offset + limit], offset, len(items))
+
+    async def software_inventory(self, host_id: str) -> list[JsonObject]:
         method = "InventoryApi.GetHostInvProducts"
         result = await self.session.result(method, szwHostId=host_id, pParams=None)
         entries = as_object(result, method).get("KLEVP_EA_PARAM_1")
         if isinstance(entries, dict):
             entries = list(entries.values())
         rows = as_rows(entries if entries is not None else [], method)
-        names = software_search_terms(query)
-        fields = ("ProductID", "DisplayName", "DisplayVersion", "Publisher", "InstallDate")
-        items = []
-        for row in rows:
-            name = row.get("DisplayName")
-            normalized = normalize(name) if isinstance(name, str) else ""
-            if not names or any(term in normalized for term in names):
-                items.append(select(row, fields))
-        items.sort(key=lambda row: tuple(str(row.get(field, "")).casefold() for field in fields))
-        return take_page(items[offset : offset + limit], offset, len(items))
+        items = [select(row, SOFTWARE_FIELDS) for row in rows]
+        items.sort(
+            key=lambda row: tuple(str(row.get(field, "")).casefold() for field in SOFTWARE_FIELDS)
+        )
+        return items
 
     async def products(self, host_id: str) -> list[JsonObject]:
         method = "HostGroup.GetHostProducts"
@@ -340,6 +351,18 @@ class Inventory:
 
 def normalize(value: str) -> str:
     return "".join(char for char in value.casefold() if char.isalnum())
+
+
+def filter_software(rows: list[JsonObject], query: str | None) -> list[JsonObject]:
+    names = software_search_terms(query)
+    if not names:
+        return rows
+    items = []
+    for row in rows:
+        name = row.get("DisplayName")
+        if isinstance(name, str) and any(term in normalize(name) for term in names):
+            items.append(row)
+    return items
 
 
 def software_search_terms(query: str | None) -> tuple[str, ...]:

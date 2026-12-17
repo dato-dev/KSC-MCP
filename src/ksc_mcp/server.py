@@ -14,6 +14,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from .host_card import HostCardResult, build_host_card
 from .inventory import Inventory, Page
 from .logging import configure_logging, elapsed_ms
 from .settings import Settings
@@ -87,6 +88,21 @@ def register_tools(mcp: FastMCP, client: KscClient) -> None:
         """Get host names, OS, administration group and last KSC/Network Agent timestamps."""
         async with inventory("get_host") as ksc:
             return await ksc.host(host_id)
+
+    @mcp.tool(annotations=read_only)
+    async def get_host_card(
+        query: EntityId,
+        include_hardware: bool = False,
+        include_vulnerabilities: bool = False,
+    ) -> HostCardResult:
+        """Get a host overview using its exact name, FQDN or KSC host ID.
+
+        If ambiguous, ask the user to choose a candidate and retry with its host_id.
+        The card includes KSC agent versions, effective group policies, host policy profiles and
+        running local tasks. Request hardware or current vulnerabilities with the optional flags.
+        """
+        async with inventory("get_host_card") as ksc:
+            return await build_host_card(ksc, query, include_hardware, include_vulnerabilities)
 
     @mcp.tool(annotations=read_only)
     async def list_host_hardware(host_id: EntityId, offset: Offset = 0, limit: Limit = 25) -> Page:

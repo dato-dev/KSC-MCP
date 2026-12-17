@@ -76,7 +76,7 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 13
+        assert len(tools) == 14
         assert all(tool["annotations"]["readOnlyHint"] for tool in tools)
         search = next(tool for tool in tools if tool["name"] == "search_hosts")
         assert search["inputSchema"]["properties"]["limit"]["maximum"] == 100
@@ -89,6 +89,267 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
             },
         )
         assert invalid["isError"]
+
+
+@pytest.mark.anyio
+async def test_host_card_combines_inventory_policies_and_running_tasks() -> None:
+    host = {
+        "KLHST_WKS_HOSTNAME": "host-01",
+        "KLHST_WKS_DN": "srv-01",
+        "KLHST_WKS_FQDN": "srv-01.example.org",
+        "KLHST_WKS_GROUPID": 23,
+        "KLHST_WKS_OS_NAME": "Windows Server",
+        "KLHST_WKS_LAST_NAGENT_CONNECTED": {"type": "datetime", "value": "2026-12-17T17:00:00Z"},
+    }
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "HostGroup.FindHosts":
+                assert '(KLHST_WKS_FQDN="srv-01.example.org")' in payload["wstrFilter"]
+                body = {"strAccessor": "host-search", "PxgRetVal": 1}
+            case "ChunkAccessor.GetItemsChunk":
+                body = {"pChunk": {"KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": host}]}}
+            case "HostGroup.GetGroupInfoEx":
+                assert payload["nGroupId"] == 23
+                body = {
+                    "PxgRetVal": {"id": 23, "name": "Servers", "grp_full_name": "Managed/Servers"}
+                }
+            case "HostGroup.GetHostProducts":
+                body = {
+                    "PxgRetVal": {
+                        "1103": {
+                            "type": "params",
+                            "value": {
+                                "1.0.0.0": {
+                                    "type": "params",
+                                    "value": {
+                                        "DisplayName": "Network Agent",
+                                        "ConnProdVersion": "15.0.0.12912",
+                                    },
+                                },
+                            },
+                        }
+                    }
+                }
+            case "InventoryApi.GetHostInvProducts":
+                body = {
+                    "PxgRetVal": {
+                        "KLEVP_EA_PARAM_1": [
+                            {
+                                "type": "params",
+                                "value": {
+                                    "DisplayName": "MULTIFACTOR Logon",
+                                    "DisplayVersion": "1.5.1",
+                                },
+                            },
+                            {
+                                "type": "params",
+                                "value": {
+                                    "DisplayName": "Solar EDR Agent",
+                                    "DisplayVersion": "2.1",
+                                },
+                            },
+                        ]
+                    }
+                }
+            case "Policy.GetEffectivePoliciesForGroup":
+                body = {
+                    "PxgRetVal": [
+                        {
+                            "type": "params",
+                            "value": {
+                                "KLPOL_DN": "Server policy",
+                                "KLPOL_ACTIVE": True,
+                                "KLPOL_INHERITED": True,
+                            },
+                        }
+                    ]
+                }
+            case "SrvView.ResetIterator":
+                view = payload["wstrViewName"]
+                assert view in ("KLPOL_PROFILE_HST", "HostTasksSrvView")
+                if view == "HostTasksSrvView":
+                    assert payload["wstrFilter"] == "(nState=1)"
+                body = {"wstrIteratorId": view}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": 1}
+            case "SrvView.GetRecordRange":
+                row = (
+                    {"KLSSPOL_PRF_NAME": "Server profile"}
+                    if payload["wstrIteratorId"] == "KLPOL_PROFILE_HST"
+                    else {"txtDisplayName": "Scan", "nState": 1}
+                )
+                body = {"pRecords": {"KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row}]}}
+            case "Session.EndSession" | "ChunkAccessor.Release" | "SrvView.ReleaseIterator":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method: {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "get_host_card",
+                "arguments": {"query": "srv-01.example.org"},
+            },
+        )
+
+    report = result["structuredContent"]
+    assert report["status"] == "found"
+    card = report["card"]
+    assert card["host"]["fqdn"] == "srv-01.example.org"
+    assert card["host"]["operating_system"] == "Windows Server"
+    assert card["host"]["last_agent_connection"] == "2026-12-17T17:00:00Z"
+    assert card["group"]["grp_full_name"] == "Managed/Servers"
+    assert card["managed_products"][0]["ConnProdVersion"] == "15.0.0.12912"
+    assert card["agent_versions"]["multifactor"][0]["DisplayVersion"] == "1.5.1"
+    assert card["agent_versions"]["rt_edr"][0]["DisplayVersion"] == "2.1"
+    assert card["effective_policies"][0]["KLPOL_INHERITED"]
+    assert card["active_policy_profiles"]["items"][0]["KLSSPOL_PRF_NAME"] == "Server profile"
+    assert card["running_local_tasks"]["items"][0]["txtDisplayName"] == "Scan"
+    assert card["unavailable_sections"] == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("records", "status"),
+    [
+        ([], "not_found"),
+        (
+            [
+                {"KLHST_WKS_HOSTNAME": "id-a", "KLHST_WKS_FQDN": "srv-01.a.example.org"},
+                {"KLHST_WKS_HOSTNAME": "id-b", "KLHST_WKS_FQDN": "srv-01.b.example.org"},
+            ],
+            "ambiguous",
+        ),
+    ],
+)
+async def test_host_card_does_not_choose_between_multiple_hosts(
+    records: list[dict[str, str]], status: str
+) -> None:
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "HostGroup.FindHosts":
+                body = {"PxgRetVal": len(records)}
+                if records:
+                    body["strAccessor"] = "host-search"
+            case "ChunkAccessor.GetItemsChunk":
+                body = {
+                    "pChunk": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {"type": "params", "value": row} for row in records
+                        ]
+                    }
+                }
+            case "Session.EndSession" | "ChunkAccessor.Release":
+                body = {}
+            case _:
+                pytest.fail(f"Host details must wait for disambiguation: {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "get_host_card",
+                "arguments": {"query": "srv-01"},
+            },
+        )
+
+    report = result["structuredContent"]
+    assert report["status"] == status
+    assert report["card"] is None
+    assert report["total_matches"] == len(records)
+    assert [row["host_id"] for row in report["candidates"]] == [
+        row["KLHST_WKS_HOSTNAME"] for row in records
+    ]
+
+
+@pytest.mark.anyio
+async def test_host_card_preserves_available_data_when_a_section_fails() -> None:
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "HostGroup.FindHosts":
+                assert '(KLHST_WKS_HOSTNAME="host-01")' in payload["wstrFilter"]
+                body = {"strAccessor": "host-search", "PxgRetVal": 1}
+            case "ChunkAccessor.GetItemsChunk":
+                body = {
+                    "pChunk": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {
+                                "type": "params",
+                                "value": {"KLHST_WKS_HOSTNAME": "host-01", "KLHST_WKS_GROUPID": 23},
+                            }
+                        ]
+                    }
+                }
+            case "HostGroup.GetGroupInfoEx":
+                body = {"PxgRetVal": {"name": "Servers"}}
+            case "Policy.GetEffectivePoliciesForGroup":
+                return httpx.Response(403)
+            case "HostGroup.GetHostProducts" | "InventoryApi.GetHostInvProducts":
+                body = {"PxgRetVal": {}}
+            case "SrvView.ResetIterator":
+                body = {"wstrIteratorId": payload["wstrViewName"]}
+            case "SrvView.GetRecordCount":
+                body = {
+                    "PxgRetVal": int(
+                        payload["wstrIteratorId"]
+                        in {
+                            "HWInvPCSrvViewName",
+                            "v_vapm_vulnerability",
+                        }
+                    )
+                }
+            case "SrvView.GetRecordRange":
+                row = (
+                    {"dev_name": "Processor"}
+                    if payload["wstrIteratorId"] == "HWInvPCSrvViewName"
+                    else {"strCVE": "CVE-2026-1234"}
+                )
+                body = {"pRecords": {"KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row}]}}
+            case "Session.EndSession" | "ChunkAccessor.Release" | "SrvView.ReleaseIterator":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method: {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "get_host_card",
+                "arguments": {
+                    "query": "host-01",
+                    "include_hardware": True,
+                    "include_vulnerabilities": True,
+                },
+            },
+        )
+
+    card = result["structuredContent"]["card"]
+    assert card["group"]["name"] == "Servers"
+    assert card["effective_policies"] is None
+    assert card["active_policy_profiles"]["items"] == []
+    assert card["agent_versions"] is None
+    assert set(card["unavailable_sections"]) == {"effective_policies", "agent_versions"}
+    assert card["hardware"]["items"] == [{"dev_name": "Processor"}]
+    assert card["current_vulnerabilities"]["items"] == [{"strCVE": "CVE-2026-1234"}]
 
 
 @pytest.mark.anyio
