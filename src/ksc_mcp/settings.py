@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     ksc_domain: str | None = None
     ksc_virtual_server: str | None = None
     ksc_ca_file: Path | None = None
+    ksc_verify_tls: bool = True
     ksc_timeout_seconds: float = Field(default=20, gt=0, le=120)
     mcp_bearer_token: SecretStr
     mcp_allowed_hosts: list[str] = [
@@ -81,6 +82,9 @@ class Settings(BaseSettings):
 
     def tls_context(self) -> ssl.SSLContext:
         context = ssl.create_default_context()
-        if self.ksc_ca_file:
+        if not self.ksc_verify_tls:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        elif self.ksc_ca_file:
             context.load_verify_locations(cafile=str(self.ksc_ca_file))
         return context

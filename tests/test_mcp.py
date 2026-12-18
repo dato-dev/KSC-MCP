@@ -1,10 +1,12 @@
 import json
 import re
+import ssl
 from base64 import b64encode
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from io import BytesIO, StringIO
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -21,6 +23,36 @@ HEADERS = {
     "Authorization": f"Bearer {TOKEN}",
     "Accept": "application/json, text/event-stream",
 }
+
+
+def test_ksc_tls_verification_is_enabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KSC_VERIFY_TLS", raising=False)
+    monkeypatch.delenv("KSC_CA_FILE", raising=False)
+    settings = Settings(
+        ksc_url="https://ksc.example.org:13299",
+        ksc_token="test-ksc-token",
+        mcp_bearer_token=TOKEN,
+        _env_file=None,
+    )
+    context = settings.tls_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+
+
+def test_ksc_tls_verification_can_be_disabled_in_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("KSC_VERIFY_TLS", "false")
+    monkeypatch.setenv("KSC_CA_FILE", str(tmp_path / "unused-ca.pem"))
+    settings = Settings(
+        ksc_url="https://ksc.example.org:13299",
+        ksc_token="test-ksc-token",
+        mcp_bearer_token=TOKEN,
+        _env_file=None,
+    )
+    context = settings.tls_context()
+    assert context.verify_mode == ssl.CERT_NONE
+    assert not context.check_hostname
 
 
 @pytest.fixture

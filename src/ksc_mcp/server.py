@@ -382,6 +382,10 @@ def create_app(
     if settings is None:
         settings = Settings()
         configure_logging(settings.log_level)
+    if not settings.ksc_verify_tls:
+        logger.bind(event="ksc_tls_verification_disabled").warning(
+            "KSC TLS certificate verification disabled"
+        )
     mcp = FastMCP(
         "Kaspersky Security Center",
         instructions=(

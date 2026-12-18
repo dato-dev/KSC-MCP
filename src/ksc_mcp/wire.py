@@ -81,9 +81,11 @@ class KscClient:
             )
             raise KscError(f"KSC timed out in {method} (request {request_id})") from exc
         except httpx.RequestError as exc:
-            log.bind(event="ksc_connection_error", duration_ms=elapsed_ms(started)).warning(
-                "KSC connection failed"
-            )
+            log.bind(
+                event="ksc_connection_error",
+                error_type=type(exc).__name__,
+                duration_ms=elapsed_ms(started),
+            ).warning("KSC connection failed")
             raise KscError(f"KSC connection failed in {method} (request {request_id})") from exc
         log = log.bind(status_code=response.status_code, duration_ms=elapsed_ms(started))
         if response.status_code != 200:
