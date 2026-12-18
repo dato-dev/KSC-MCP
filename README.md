@@ -22,17 +22,18 @@ uv sync --locked
 uv run ksc-mcp
 ```
 
-Сборка и запуск в Docker
+Сборка и запуск через Docker Compose
 
 ```sh
-docker build -t ksc-mcp .
-docker run --rm --env-file .env -p 127.0.0.1:8000:8000 ksc-mcp
+docker build -t ksc-mcp:0.1.0 .
+docker compose up -d
+docker compose ps
+docker compose logs -f ksc-mcp
 ```
 
-Если нужен внутренний CA, укажите путь внутри контейнера через
-`-e KSC_CA_FILE=/certs/ksc-ca.pem` и добавьте
-`-v /absolute/path/ksc-ca.pem:/certs/ksc-ca.pem:ro`. Файл должен быть доступен
-на чтение пользователю контейнера с UID `10001`.
+Если нужен внутренний CA, укажите `KSC_CA_FILE=/certs/ksc-ca.pem` в `.env`
+и включите секцию `volumes` из `compose.yaml`, подставив путь к PEM-файлу.
+Файл должен быть доступен на чтение пользователю контейнера с UID `10001`.
 
 В MCP-клиенте укажите `http://127.0.0.1:8000/mcp`, транспорт Streamable HTTP и
 заголовок `Authorization: Bearer <MCP_BEARER_TOKEN>`. Для сетевого доступа

@@ -19,7 +19,7 @@ shasum -a 256 ksc-mcp-0.1.0-linux-amd64.tar.gz
 Убедитесь, что выбран локальный Docker-контекст. При использовании OrbStack
 можно явно добавить `--context orbstack` после `docker` в команды сборки.
 
-Перенесите архив и `.env.example` на рабочий сервер согласованным способом.
+Перенесите архив, `compose.yaml` и `.env.example` на рабочий сервер согласованным способом.
 Сверьте контрольную сумму архива там и загрузите образ в локальный Docker:
 
 ```sh
@@ -29,7 +29,7 @@ docker image inspect ksc-mcp:0.1.0 --format '{{.Os}}/{{.Architecture}}'
 ```
 
 Сборка использует зафиксированные зависимости из `uv.lock`. На рабочем сервере
-достаточно установленного Docker, сетевого доступа к KSC и к клиентам MCP.
+достаточно установленного Docker с Compose (`docker compose`), сетевого доступа к KSC и к клиентам MCP.
 
 ## 2. Задайте настройки KSC и запустите контейнер
 
@@ -57,26 +57,33 @@ LOG_LEVEL=INFO
 Для доменной учётной записи задайте `KSC_INTERNAL=false` и `KSC_DOMAIN`.
 При авторизации через `KSC_TOKEN` удалите `KSC_USERNAME` и `KSC_PASSWORD`.
 Для виртуального сервера добавьте `KSC_VIRTUAL_SERVER`. Если KSC использует
-сертификат внутреннего УЦ, добавьте его PEM-файл к запуску контейнера через
-`-e KSC_CA_FILE=/certs/ksc-ca.pem` и `-v /absolute/path/ksc-ca.pem:/certs/ksc-ca.pem:ro`.
+сертификат внутреннего УЦ, задайте `KSC_CA_FILE=/certs/ksc-ca.pem` в `.env`
+и раскомментируйте `volumes` в `compose.yaml`, подставив реальный путь к PEM-файлу.
 Файл должен быть доступен для чтения UID 10001 внутри контейнера.
 
 Пароль KSC и `MCP_BEARER_TOKEN` храните вне репозитория и передавайте только
 на этапе запуска. Клиентам нужен только токен MCP. Для рабочего адреса замените
 `ksc-mcp.example.org` в `MCP_ALLOWED_HOSTS` и примерах ниже своим DNS-именем.
+Если пароль содержит `$`, задайте его в `.env` в одинарных кавычках, чтобы Compose
+не интерпретировал значение как переменную окружения.
 
 Запустите контейнер с публикацией порта только на loopback рабочего сервера:
 
 ```sh
-docker run -d --name ksc-mcp \
-  --restart unless-stopped \
-  --env-file .env \
-  -p 127.0.0.1:8000:8000 \
-  ksc-mcp:0.1.0
+docker compose up -d
+docker compose ps
 
 curl -fsS http://127.0.0.1:8000/healthz
-docker logs --tail 30 ksc-mcp
+docker compose logs --tail 30 ksc-mcp
 ```
+
+Compose использует загруженный образ `ksc-mcp:0.1.0` с `pull_policy: never`
+и автоматически перезапускает контейнер при сбоях. Проверка состояния выполняется
+через `/healthz`. При необходимости выберите другой тег образа через переменную
+`KSC_MCP_IMAGE` или другой внешний порт через `KSC_MCP_PORT` перед запуском Compose,
+например `KSC_MCP_PORT=8080 docker compose up -d`. В этом случае используйте
+выбранный порт в вышестоящем прокси и локальных проверках.
+Для штатной остановки выполните `docker compose down`.
 
 Ответ `{"status":"ok"}` подтверждает готовность HTTP-сервера. Для проверки
 самого KSC вызовите `get_ksc_server_info` из MCP-клиента (раздел 6).
@@ -117,15 +124,16 @@ server {
 рабочей сетью или VPN. В `/mcp`, `/healthz` и `/exports/` запросы должны попадать
 в один экземпляр приложения. Для выдачи Excel-ссылок Uvicorn должен доверять
 адресу непосредственного прокси, видимому из контейнера. Если адрес отличается
-от `127.0.0.1`, передайте его через `-e FORWARDED_ALLOW_IPS=<адрес-прокси>` в
-`docker run`. На Linux с обычной сетью Docker это часто адрес шлюза контейнера,
+от `127.0.0.1`, задайте `FORWARDED_ALLOW_IPS=<адрес-прокси>` в `.env`.
+На Linux с обычной сетью Docker это часто адрес шлюза контейнера,
 который можно узнать командой:
 
 ```sh
-docker inspect ksc-mcp --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
+docker inspect "$(docker compose ps -q ksc-mcp)" --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
 ```
 
-После изменения параметров запуска пересоздайте контейнер. `MCP_ALLOWED_HOSTS`
+После изменения параметров запуска выполните `docker compose up -d --force-recreate`.
+`MCP_ALLOWED_HOSTS`
 должен включать внешний Host прокси. При использовании нестандартного порта
 добавьте и вариант с портом. Для браузерного MCP-клиента с заголовком `Origin`
 добавьте соответствующий доверенный origin в `MCP_ALLOWED_ORIGINS` (JSON-массив).
@@ -275,4 +283,4 @@ opencode
 контейнера, сертификат KSC и права сервисной учётной записи. Если клиент
 получает HTTP 401 от MCP, проверьте заголовок `Authorization`. При HTTP 421
 проверьте `MCP_ALLOWED_HOSTS`. Для диагностики просмотрите JSON-логи
-`docker logs --tail 100 ksc-mcp` и найдите запись по `request_id`.
+`docker compose logs --tail 100 ksc-mcp` и найдите запись по `request_id`.
