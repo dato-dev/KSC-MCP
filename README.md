@@ -41,6 +41,10 @@ docker run --rm --env-file .env -p 127.0.0.1:8000:8000 ksc-mcp
 доверенный `Origin` через `MCP_ALLOWED_ORIGINS`. `GET /healthz` проверяет
 доступность процесса без запроса к KSC.
 
+Пошаговая [инструкция по развёртыванию и интеграции](docs/deployment.md)
+включает перенос образа Docker в архиве `.tar.gz`, настройку HTTPS,
+подключение OpenCode и SourceCraft Code Assistant и проверку доступа к KSC.
+
 ## Логи
 
 `uv run ksc-mcp` и Docker пишут по одному JSON-объекту на строку в `stderr`.
