@@ -3058,7 +3058,9 @@ async def test_group_vulnerabilities_deduplicate_patch_rows_and_page_findings(
     assert item["host_id"] == "a" and item["instance_id"] == 11
     assert item["component"] == "=Component" and item["version"] == "001.04"
     assert item["severity"] == "critical" and item["detected_at"] == "2026-10-10T00:00:00Z"
-    assert item["patch_ids"] == [3, 4] and item["assigned_task_ids"] == [72]
+    assert item["patch_ids"] == [3, 4] and item["assigned_tasks"] == [
+        {"task_id": 72, "partly_assigned": None}
+    ]
     assert second["items"][0]["group_path"] == "Lab/Linux"
     assert all("(!(tmDisappear))" in call["wstrFilter"] and call["released"] for call in calls)
 
@@ -3254,3 +3256,145 @@ async def test_group_vulnerabilities_does_not_publish_truncated_totals() -> None
         )
     assert result["isError"] and "50000" in result["content"][0]["text"]
     assert calls[0]["released"]
+
+
+@pytest.mark.anyio
+async def test_group_vulnerabilities_keeps_healthy_batches_and_exports_failed_host_ids(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    calls = []
+    normal = vulnerability_backend(vulnerability_rows, calls)
+    hosts = [{"KLHST_WKS_HOSTNAME": f"host-{i:02}", "KLHST_WKS_GROUPID": 7} for i in range(51)]
+    hosts[-1]["KLHST_WKS_LAST_NAGENT_CONNECTED"] = "2026-12-17T17:00:00Z"
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        data = json.loads(request.content)
+        match method:
+            case "HostGroup.FindHosts":
+                body = {"strAccessor": "hosts", "PxgRetVal": 51}
+            case "ChunkAccessor.GetItemsChunk":
+                body = {"pChunk": {"KLCSP_ITERATOR_ARRAY": hosts}}
+            case "SrvView.ResetIterator":
+                calls.append(data)
+                size = 50 if len(calls) == 1 else 1
+                assert data["wstrFilter"].count("(KLHST_WKS_HOSTNAME=") == size
+                if size == 50:
+                    return httpx.Response(403)
+                assert '(KLHST_WKS_HOSTNAME="host-50")' in data["wstrFilter"]
+                body = {"wstrIteratorId": "findings"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": 1}
+            case "SrvView.GetRecordRange":
+                row = {**vulnerability_rows[0], "KLHST_WKS_HOSTNAME": "host-50"}
+                body = {"pRecords": {"KLCSP_ITERATOR_ARRAY": [row]}}
+            case _:
+                return normal(request)
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {"name": "export_group_vulnerabilities", "arguments": {"group_id": 7}},
+        )
+        export = result["structuredContent"]
+        response = await client.get(export["download_url"])
+    report = export["report"]
+    assert report["coverage"]["error_hosts"] == 50
+    assert len(report["coverage"]["error_host_ids"]) == 25
+    assert report["coverage"]["partial"] and report["total"] == 1
+    assert report["items"][0]["group_path"] == "Lab"
+    assert report["items"][0]["last_agent_connection"] == "2026-12-17T17:00:00Z"
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert len(list(book["Ошибки чтения"].values)) == 51
+        assert dict(book["Сводка"].values)["Неполная выборка"] == "Да"
+    finally:
+        book.close()
+
+
+@pytest.mark.anyio
+async def test_group_vulnerabilities_flags_conflicting_and_malformed_disappearance_dates(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    base = vulnerability_rows[0]
+    rows = [
+        {**base, "tmDisappear": "2026-10-12T00:00:00Z"},
+        {**base, "tmDisappear": "2026-11-02T00:00:00Z"},
+        {**vulnerability_rows[-1], "tmDisappear": "unreadable"},
+        {**base, "KLHST_WKS_HOSTNAME": "c"},
+        {**base, "KLHST_WKS_HOSTNAME": "c", "tmDisappear": "2026-10-12T00:00:00Z"},
+    ]
+    async with mcp_client(vulnerability_backend(rows, [])) as client:
+        for state in ("all", "historical"):
+            result = await rpc(
+                client,
+                "tools/call",
+                {
+                    "name": "report_group_vulnerabilities",
+                    "arguments": {"group_id": 7, "filters": {"state": state}},
+                },
+            )
+            report = result["structuredContent"]
+            assert report["items"][0]["conflicting_fields"] == ["tmDisappear"]
+            assert report["items"][0]["disappeared_at"] is None
+            assert report["summary"]["historical"] == 1
+            if state == "all":
+                assert report["items"][1]["state"] == "unknown"
+                assert report["items"][2]["state"] == "unknown"
+                assert report["items"][2]["conflicting_fields"] == ["tmDisappear"]
+                assert report["summary"]["unknown_state"] == 2
+                assert report["summary"]["incomplete_findings"] == 3
+            else:
+                assert report["total"] == 1
+                assert report["coverage"]["unassessable_findings"] == 2
+
+
+@pytest.mark.anyio
+async def test_group_vulnerabilities_stable_uid_pages_and_partial_task_coverage(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    base = {**vulnerability_rows[0], "nVulnInstId": None, "bIsTaskAssignedPartly": True}
+    rows = [{**base, "strVulnInstId": uid} for uid in ("X", "Y")]
+    items = []
+    async with mcp_client(vulnerability_backend(rows, [])) as client:
+        for offset in [0, 1]:
+            result = await rpc(
+                client,
+                "tools/call",
+                {
+                    "name": "report_group_vulnerabilities",
+                    "arguments": {"group_id": 7, "limit": 1, "offset": offset},
+                },
+            )
+            items.extend(result["structuredContent"]["items"])
+            rows.reverse()
+    assert [item["instance_uid"] for item in items] == ["X", "Y"]
+    assert items[0]["assigned_tasks"] == [{"task_id": 72, "partly_assigned": True}]
+    assert items[0]["fix_assigned"] is True
+
+
+@pytest.mark.anyio
+async def test_export_group_vulnerabilities_keeps_oversized_patch_lists(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    rows = [{**vulnerability_rows[0], "nPatchDbId": i} for i in range(1, 6001)]
+    async with mcp_client(vulnerability_backend(rows, [])) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {"name": "export_group_vulnerabilities", "arguments": {"group_id": 7}},
+        )
+        assert not result.get("isError")
+        response = await client.get(result["structuredContent"]["download_url"])
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        header, record = list(book["Находки"].values)
+        assert record[header.index("ID исправлений")] == "См. лист «Продолжение»"
+        _, *parts = book["Продолжение"].values
+        assert all(row[:2] == (2, "ID исправлений") for row in parts)
+        ids = "".join(row[3] for row in parts).split(", ")
+        assert len(ids) == 6000 and ids[0] == "1" and ids[-1] == "6000"
+    finally:
+        book.close()
