@@ -117,8 +117,9 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 18
+        assert len(tools) == 20
         assert {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]} == {
+            "export_events",
             "export_group_software_versions",
             "export_group_protection",
         }
@@ -1343,3 +1344,340 @@ async def test_connection_error_log_preserves_underlying_error_code(
     ]
     assert error["ksc_verify_tls"] is True
     assert "private" not in output.getvalue()
+
+
+@pytest.mark.anyio
+async def test_search_events_filters_and_pages_chronologically() -> None:
+    query = {
+        "start_time": "2026-12-17T03:00:00+03:00",
+        "end_time": "2026-12-18T00:00:00Z",
+        "host_id": "host-a",
+        "group_id": 7,
+        "event_type": "GNRL_EV_VIRUS_FOUND",
+        "severity": "critical",
+    }
+    rows = [
+        {
+            "event_db_id": {"type": "long", "value": event_id},
+            "hostname": "host-a",
+            "host_id": {"type": "long", "value": 9007199254740999},
+            "hostdn": "srv-a",
+            "group_id": 7,
+            "group_name": "Servers",
+            "product_name": "KES",
+            "product_displ_version": "12.5",
+            "event_type": "GNRL_EV_VIRUS_FOUND",
+            "event_type_display_name": "Threat found",
+            "GNRL_EA_SEVERITY": 4,
+            "rise_time": {"type": "datetime", "value": timestamp},
+            "registration_time": {"type": "datetime", "value": "2026-12-17T08:03:00Z"},
+            "GNRL_EA_DESCRIPTION": "A threat was found",
+            "KLVSRV_ID": 0,
+            "body": {"unrequested": "private event body"},
+        }
+        for event_id, timestamp in (
+            (9007199254740993, "2026-12-17T08:00:00Z"),
+            (9007199254740994, "2026-12-17T08:00:00Z"),
+            (9007199254740995, "2026-12-17T08:01:00Z"),
+        )
+    ]
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                return httpx.Response(200, json={"PxgRetVal": "event-session"})
+            case "SrvView.ResetIterator":
+                assert payload["wstrViewName"] == "EventsSrvViewName"
+                assert payload["wstrFilter"] == (
+                    '(&(|(rise_time=T"2026-12-17 00:00:00")'
+                    '(rise_time>T"2026-12-17 00:00:00"))'
+                    '(rise_time<T"2026-12-18 00:00:00")'
+                    '(hostname="host-a")(group_id=7)'
+                    '(event_type="GNRL_EV_VIRUS_FOUND")(GNRL_EA_SEVERITY=4))'
+                )
+                assert payload["vecFieldsToOrder"] == [
+                    {"type": "params", "value": {"Name": field, "Asc": True}}
+                    for field in ("rise_time", "event_db_id", "KLVSRV_ID")
+                ]
+                assert "body" not in payload["vecFieldsToReturn"]
+                return httpx.Response(200, json={"wstrIteratorId": "events"})
+            case "SrvView.GetRecordCount":
+                return httpx.Response(200, json={"PxgRetVal": 3})
+            case "SrvView.GetRecordRange":
+                assert payload["wstrIteratorId"] == "events"
+                selected = rows[payload["nStart"] : payload["nEnd"] + 1]
+                return httpx.Response(
+                    200,
+                    json={
+                        "pRecords": {
+                            "KLCSP_ITERATOR_ARRAY": [
+                                {"type": "params", "value": row} for row in selected
+                            ]
+                        }
+                    },
+                )
+            case "SrvView.ReleaseIterator" | "Session.EndSession":
+                return httpx.Response(200, json={})
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+
+    async with mcp_client(backend) as client:
+        first = await rpc(
+            client,
+            "tools/call",
+            {"name": "search_events", "arguments": {"query": query, "limit": 2}},
+        )
+        page = first["structuredContent"]
+        second = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "search_events",
+                "arguments": {"query": query, "limit": 2, "offset": page["next_offset"]},
+            },
+        )
+
+    assert page["total"] == 3
+    assert page["offset"] == 0
+    assert page["limit"] == 2
+    assert page["returned_count"] == 2
+    assert page["next_offset"] == 2
+    assert page["query"]["start_time"] == "2026-12-17T00:00:00Z"
+    assert [row["event_id"] for row in page["items"]] == [
+        "9007199254740993",
+        "9007199254740994",
+    ]
+    event = page["items"][0]
+    assert event["host_id"] == "host-a"
+    assert event["host_db_id"] == "9007199254740999"
+    assert event["host_name"] == "srv-a"
+    assert event["severity"] == "critical"
+    assert event["severity_code"] == 4
+    assert event["published_at"] == "2026-12-17T08:00:00Z"
+    assert event["registered_at"] == "2026-12-17T08:03:00Z"
+    assert event["product_name"] == "KES"
+    assert event["description"] == "A threat was found"
+    assert "private event body" not in json.dumps(page)
+    assert second["structuredContent"]["items"][0]["event_id"] == "9007199254740995"
+    assert second["structuredContent"]["next_offset"] is None
+    assert methods.count("SrvView.ReleaseIterator") == 2
+    assert methods.count("Session.EndSession") == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cursor_error", [False, True])
+@pytest.mark.parametrize("tool_name", ["search_events", "export_events"])
+async def test_events_cursor_is_released_on_empty_result_and_range_error(
+    cursor_error: bool,
+    tool_name: str,
+) -> None:
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                return httpx.Response(200, json={"PxgRetVal": "event-session"})
+            case "SrvView.ResetIterator":
+                assert payload["wstrFilter"] == (
+                    '(&(|(rise_time=T"2026-12-17 00:00:00")'
+                    '(rise_time>T"2026-12-17 00:00:00"))'
+                    '(rise_time<T"2026-12-18 00:00:00")(group_id=0))'
+                )
+                return httpx.Response(200, json={"wstrIteratorId": "events"})
+            case "SrvView.GetRecordCount":
+                return httpx.Response(200, json={"PxgRetVal": 1 if cursor_error else 0})
+            case "SrvView.GetRecordRange":
+                assert cursor_error
+                return httpx.Response(200, json={"PxgError": {"code": 123}})
+            case "SrvView.ReleaseIterator":
+                assert payload == {"wstrIteratorId": "events"}
+                return httpx.Response(200, json={})
+            case "Session.EndSession":
+                return httpx.Response(200, json={})
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": tool_name,
+                "arguments": {
+                    "query": {
+                        "start_time": "2026-12-17T00:00:00Z",
+                        "end_time": "2026-12-18T00:00:00Z",
+                        "group_id": 0,
+                    }
+                },
+            },
+        )
+        if not cursor_error and tool_name == "export_events":
+            download = await client.get(result["structuredContent"]["download_url"])
+            assert download.status_code == 200
+            workbook = load_workbook(BytesIO(download.content), read_only=True)
+            try:
+                metadata = dict(row[:2] for row in workbook["Параметры"].values)
+                assert metadata["Область"] == "Прямая группа"
+                assert metadata["ID группы"] == 0
+                assert metadata["Выгружено событий"] == 0
+                assert len(list(workbook["События"].values)) == 1
+            finally:
+                workbook.close()
+    if cursor_error:
+        assert result["isError"]
+        assert "KSC error 123" in result["content"][0]["text"]
+    else:
+        page = result["structuredContent"]
+        if tool_name == "search_events":
+            assert page["items"] == []
+        assert page["total"] == 0
+        assert page["returned_count"] == 0
+        assert page["next_offset"] is None
+        assert "SrvView.GetRecordRange" not in methods
+    assert methods[-2:] == ["SrvView.ReleaseIterator", "Session.EndSession"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"start_time": "2026-12-17T00:00:00", "end_time": "2026-12-18T00:00:00Z"},
+        {"start_time": "2026-12-18T00:00:00Z", "end_time": "2026-12-17T00:00:00Z"},
+        {"start_time": "2026-12-17T00:00:00.1Z", "end_time": "2026-12-18T00:00:00Z"},
+        {
+            "start_time": "2026-12-17T00:00:00Z",
+            "end_time": "2026-12-18T00:00:00Z",
+            "host_id": "host-*",
+        },
+    ],
+)
+async def test_invalid_event_queries_do_not_contact_ksc(query: dict[str, str]) -> None:
+    def backend(_: httpx.Request) -> httpx.Response:
+        pytest.fail("Invalid event queries must not contact KSC")
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client, "tools/call", {"name": "search_events", "arguments": {"query": query}}
+        )
+    assert result["isError"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fail_second_chunk", [False, True])
+async def test_events_export_uses_one_cursor_and_preserves_selection_and_ids(
+    fail_second_chunk: bool,
+) -> None:
+    query = {
+        "start_time": "2026-12-17T00:00:00Z",
+        "end_time": "2026-12-18T00:00:00Z",
+    }
+    first_id = 9007199254740993
+    rows = [
+        {
+            "event_db_id": {"type": "long", "value": first_id + index},
+            "hostname": "host-a",
+            "hostdn": "srv-a",
+            "rise_time": {"type": "datetime", "value": "2026-12-17T08:00:00Z"},
+            "GNRL_EA_DESCRIPTION": "=SUM(1,2)",
+        }
+        for index in range(1003)
+    ]
+    methods = []
+    ranges = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                return httpx.Response(200, json={"PxgRetVal": "event-session"})
+            case "SrvView.ResetIterator":
+                assert payload["wstrFilter"] == (
+                    '(&(|(rise_time=T"2026-12-17 00:00:00")'
+                    '(rise_time>T"2026-12-17 00:00:00"))'
+                    '(rise_time<T"2026-12-18 00:00:00"))'
+                )
+                return httpx.Response(200, json={"wstrIteratorId": "events"})
+            case "SrvView.GetRecordCount":
+                return httpx.Response(200, json={"PxgRetVal": len(rows)})
+            case "SrvView.GetRecordRange":
+                assert payload["wstrIteratorId"] == "events"
+                start, end = payload["nStart"], payload["nEnd"]
+                ranges.append((start, end))
+                if fail_second_chunk and start == 1001:
+                    return httpx.Response(200, json={"PxgError": {"code": 123}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "pRecords": {
+                            "KLCSP_ITERATOR_ARRAY": [
+                                {"type": "params", "value": row} for row in rows[start : end + 1]
+                            ]
+                        }
+                    },
+                )
+            case "SrvView.ReleaseIterator" | "Session.EndSession":
+                return httpx.Response(200, json={})
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+
+    async with mcp_client(backend, base_url="https://mcp.example.org") as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "export_events",
+                "arguments": {"query": query, "offset": 1, "limit": 1001},
+            },
+        )
+        if not fail_second_chunk:
+            export = result["structuredContent"]
+            response = await client.get(export["download_url"])
+    assert methods.count("SrvView.ResetIterator") == 1
+    assert ranges == [(1, 1000), (1001, 1001)]
+    assert methods[-2:] == ["SrvView.ReleaseIterator", "Session.EndSession"]
+    if fail_second_chunk:
+        assert result["isError"]
+        assert "download_url" not in result.get("structuredContent", {})
+        return
+
+    assert response.status_code == 200
+    assert response.headers["Content-Disposition"] == 'attachment; filename="ksc-events.xlsx"'
+    assert export["total"] == 1003
+    assert export["offset"] == 1
+    assert export["returned_count"] == 1001
+    assert export["next_offset"] == 1002
+    assert "items" not in export
+
+    workbook = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert workbook.sheetnames == ["Параметры", "События"]
+        metadata = {row[0]: row[1] for row in workbook["Параметры"].values if len(row) > 1}
+        assert metadata["Начало периода (UTC)"] == "2026-12-17T00:00:00Z"
+        assert metadata["Конец периода (UTC, не включительно)"] == "2026-12-18T00:00:00Z"
+        assert metadata["Область"] == "Доступная область KSC"
+        assert metadata["Всего событий по данным KSC"] == 1003
+        assert metadata["Выгружено событий"] == 1001
+        assert metadata["Следующее смещение"] == 1002
+        sheet = workbook["События"]
+        header = next(sheet.values)
+        events = list(sheet.iter_rows(min_row=2))
+        assert len(events) == 1001
+        id_index = header.index("ID события")
+        description_index = header.index("Описание")
+        assert events[0][id_index].value == str(first_id + 1)
+        assert events[-1][id_index].value == str(first_id + 1001)
+        assert events[0][id_index].data_type == "s"
+        assert events[0][description_index].value == "=SUM(1,2)"
+        assert events[0][description_index].data_type == "s"
+    finally:
+        workbook.close()

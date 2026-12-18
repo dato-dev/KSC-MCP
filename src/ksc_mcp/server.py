@@ -17,6 +17,8 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.datastructures import URL
 
+from .event_workbook import build_event_workbook
+from .events import MAX_EVENT_EXPORT_SIZE, EventPage, EventQuery, EventSelection, search_event_page
 from .host_card import HostCardResult, build_host_card
 from .inventory import Inventory, Page
 from .logging import configure_logging, elapsed_ms
@@ -52,6 +54,7 @@ Search = Annotated[str, Field(min_length=1, max_length=120, strict=True)]
 GroupId = Annotated[int, Field(ge=0, le=2_147_483_647, strict=True)]
 Offset = Annotated[int, Field(ge=0, le=2_147_483_647, strict=True)]
 Limit = Annotated[int, Field(ge=1, le=100, strict=True)]
+EventExportLimit = Annotated[int, Field(ge=1, le=MAX_EVENT_EXPORT_SIZE, strict=True)]
 
 
 class SoftwareReportExport(BaseModel):
@@ -64,6 +67,11 @@ class ProtectionReportExport(BaseModel):
     download_url: str
     expires_in_seconds: int
     report: GroupProtectionReport
+
+
+class EventExport(EventSelection):
+    download_url: str
+    expires_in_seconds: int
 
 
 def is_export_request(request: Request) -> bool:
@@ -240,6 +248,42 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         """List KSC vulnerability findings on the host. Defaults to current findings."""
         async with inventory("list_host_vulnerabilities") as ksc:
             return await ksc.vulnerabilities(host_id, include_history, offset, limit)
+
+    @mcp.tool(annotations=read_only)
+    async def search_events(query: EventQuery, offset: Offset = 0, limit: Limit = 25) -> EventPage:
+        """Search registered KSC events in a required UTC publication-time interval.
+
+        Use host_id from search_hosts, direct group_id from list_groups, event type and severity.
+        With no host or group filter, search the accessible KSC area. Return oldest events first
+        with a stable event-ID tie-breaker. Each page queries current KSC data.
+        """
+        async with inventory("search_events") as ksc:
+            return await search_event_page(ksc, query, offset, limit)
+
+    @mcp.tool(annotations=create_export)
+    async def export_events(
+        query: EventQuery,
+        ctx: Context,
+        offset: Offset = 0,
+        limit: EventExportLimit = MAX_EVENT_EXPORT_SIZE,
+    ) -> EventExport:
+        """Export selected KSC events to Excel, using the same query as search_events.
+
+        Export up to 10,000 rows from offset using one KSC cursor. The workbook includes
+        filters, period and selection counts. Use next_offset to export more matching events.
+        The download link expires after ten minutes.
+        """
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_events"), export_slots:
+            async with client.session() as session:
+                report = await search_event_page(Inventory(session), query, offset, limit)
+            return EventExport(
+                **report.model_dump(exclude={"items"}),
+                download_url=await download_url(
+                    base_url, "ksc-events.xlsx", build_event_workbook, report
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+            )
 
     @mcp.tool(annotations=read_only)
     async def list_host_software(

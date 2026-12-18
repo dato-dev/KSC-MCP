@@ -63,6 +63,7 @@ TASK_FIELDS = ("strTask", "txtDisplayName", "TASK_NAME", "TASKID_PRODUCT_NAME")
 SOFTWARE_FIELDS = ("ProductID", "DisplayName", "DisplayVersion", "Publisher", "InstallDate")
 FIND_LIFETIME = 60
 HOST_CHUNK_SIZE = 100
+VIEW_CHUNK_SIZE = 1000
 MAX_CONCURRENT_HOST_REQUESTS = 8
 MULTIFACTOR_NAMES = ("multifactor", "мультифактор")
 RT_EDR_NAMES = ("rtedr", "solaredr", "ртедр", "ртedr")
@@ -222,10 +223,14 @@ class Inventory:
             count = min(limit, total - offset)
             if count <= 0:
                 return take_page([], offset, total)
-            response = await self.session.call(
-                "SrvView.GetRecordRange", **iterator, nStart=offset, nEnd=offset + count - 1
-            )
-            return take_page(page_records(response, "pRecords", count), offset, total)
+            rows = []
+            for start in range(offset, offset + count, VIEW_CHUNK_SIZE):
+                end = min(start + VIEW_CHUNK_SIZE, offset + count) - 1
+                response = await self.session.call(
+                    "SrvView.GetRecordRange", **iterator, nStart=start, nEnd=end
+                )
+                rows.extend(page_records(response, "pRecords", end - start + 1))
+            return take_page(rows, offset, total)
         finally:
             await self.session.cleanup("SrvView.ReleaseIterator", iterator)
 
