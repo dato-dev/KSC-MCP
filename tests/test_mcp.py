@@ -117,7 +117,7 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 25
+        assert len(tools) == 26
         assert {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]} == {
             "export_detections",
             "export_events",
@@ -689,7 +689,7 @@ async def test_group_software_report_counts_all_hosts_and_keeps_inventory_states
                     return httpx.Response(200, json={"PxgError": {"code": 123, "message": "Error"}})
                 body = {
                     "PxgRetVal": {
-                        "KLEVP_EA_PARAM_1": [
+                        "GNRL_EA_PARAM_1": [
                             {"type": "params", "value": row} for row in software[host_id]
                         ]
                     }
@@ -860,6 +860,9 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
         "KLHST_WKS_FQDN": "srv-01.example.org",
         "KLHST_WKS_GROUPID": 23,
         "KLHST_WKS_OS_NAME": "Windows Server",
+        "KLHST_WKS_PTYPE": 2,
+        "KLHST_WKS_OS_VER_MAJOR": 10,
+        "KLHST_WKS_OS_VER_MINOR": 0,
         "KLHST_WKS_LAST_NAGENT_CONNECTED": {"type": "datetime", "value": "2026-12-17T17:00:00Z"},
     }
 
@@ -879,6 +882,8 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
                 body = {
                     "PxgRetVal": {"id": 23, "name": "Servers", "grp_full_name": "Managed/Servers"}
                 }
+            case "HostGroup.SS_Read":
+                body = {"PxgRetVal": {"OS Version": "10.0.20348"}}
             case "HostGroup.GetHostProducts":
                 body = {
                     "PxgRetVal": {
@@ -966,6 +971,8 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
     card = report["card"]
     assert card["host"]["fqdn"] == "srv-01.example.org"
     assert card["host"]["operating_system"] == "Windows Server"
+    assert card["host"]["os_version"] == "10.0.20348"
+    assert card["host"]["linux_kernel_version"] is None
     assert card["host"]["last_agent_connection"] == "2026-12-17T17:00:00Z"
     assert card["group"]["grp_full_name"] == "Managed/Servers"
     assert card["managed_products"][0]["ConnProdVersion"] == "15.0.0.12912"
@@ -1080,7 +1087,7 @@ async def test_host_card_preserves_available_data_when_a_section_fails() -> None
                 }
             case "HostGroup.GetGroupInfoEx":
                 body = {"PxgRetVal": {"name": "Servers"}}
-            case "Policy.GetEffectivePoliciesForGroup":
+            case "Policy.GetEffectivePoliciesForGroup" | "HostGroup.SS_Read":
                 return httpx.Response(403)
             case "HostGroup.GetHostProducts" | "InventoryApi.GetHostInvProducts":
                 body = {"PxgRetVal": {}}
@@ -1130,6 +1137,7 @@ async def test_host_card_preserves_available_data_when_a_section_fails() -> None
     assert card["third_party_software_versions"] is None
     assert set(card["unavailable_sections"]) == {
         "effective_policies",
+        "os_details",
         "third_party_software_versions",
     }
     assert card["hardware"]["items"] == [{"dev_name": "Processor"}]
@@ -2692,3 +2700,221 @@ async def test_detection_report_keeps_ambiguous_scopes_and_conflicting_results_s
     assert report["items"][4]["source_quality"] == "incomplete"
     assert len(report["items"][4]["processing_results"]) == 3
     assert report["items"][5]["outcome"] == "passed"
+
+
+@pytest.mark.anyio
+async def test_linux_card_uses_kernel_pair_and_human_os_version() -> None:
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "HostGroup.FindHosts":
+                assert {
+                    "KLHST_WKS_OS_VER_MAJOR",
+                    "KLHST_WKS_OS_VER_MINOR",
+                    "KLHST_WKS_PTYPE",
+                } <= set(json.loads(request.content)["vecFieldsToReturn"])
+                body = {"strAccessor": "hosts", "PxgRetVal": 1}
+            case "ChunkAccessor.GetItemsChunk":
+                host = {
+                    "KLHST_WKS_HOSTNAME": "linux-id",
+                    "KLHST_WKS_OS_NAME": "Linux",
+                    "KLHST_WKS_PTYPE": 6,
+                    "KLHST_WKS_OS_VER_MAJOR": 1284,
+                    "KLHST_WKS_OS_VER_MINOR": 153,
+                }
+                body = {"pChunk": {"KLCSP_ITERATOR_ARRAY": [host]}}
+            case "HostGroup.SS_Read":
+                assert json.loads(request.content) == {
+                    "strHostName": "linux-id",
+                    "strType": "SS_PRODINFO",
+                    "strProduct": ".core",
+                    "strVersion": ".independent",
+                    "strSection": "KLHINF",
+                }
+                body = {
+                    "PxgRetVal": {
+                        "OS Name": "Ubuntu",
+                        "OS Version": "20.04 LTS",
+                        "OS Directory": "private",
+                    }
+                }
+            case "InventoryApi.GetHostInvProducts":
+                body = {
+                    "PxgRetVal": {
+                        "GNRL_EA_PARAM_1": [
+                            {"ProductID": "unnamed-product"},
+                            {"DisplayName": "avd", "DisplayVersion": "1.3.0"},
+                        ]
+                    }
+                }
+            case "SrvView.ResetIterator":
+                body = {"wstrIteratorId": "items"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": 0}
+            case _:
+                body = {"PxgRetVal": {}}
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client, "tools/call", {"name": "get_host_card", "arguments": {"query": "linux-id"}}
+        )
+    host = result["structuredContent"]["card"]["host"]
+    assert host.get("linux_kernel_version") == "5.4.0.153"
+    card = result["structuredContent"]["card"]
+    assert card["software_inventory_count"] == 2
+    assert card["third_party_software_versions"]["rt_edr"] == [
+        {"DisplayName": "avd", "DisplayVersion": "1.3.0"}
+    ]
+    assert host["os_name"] == "Ubuntu"
+    assert host["os_version"] == "20.04 LTS"
+    assert "private" not in str(result)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("container", "expected"),
+    [
+        (
+            {
+                "GNRL_EA_PARAM_1": [
+                    {
+                        "type": "params",
+                        "value": {
+                            "DisplayName": "Агент RT Protect EDR",
+                            "DisplayVersion": "3.4",
+                            "UninstallString": "private",
+                        },
+                    }
+                ]
+            },
+            "found",
+        ),
+        ({"KLEVP_EA_PARAM_1": [{"DisplayName": "Other"}]}, "not_found"),
+        ({"GNRL_EA_PARAM_1": []}, "no_data"),
+        ({"unexpected": [{"DisplayName": "private"}]}, "error"),
+    ],
+)
+async def test_host_registry_coverage(container: dict[str, Any], expected: str) -> None:
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(
+            200, json={"PxgRetVal": "abc" if method == "Session.StartSession" else container}
+        )
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {"name": "list_host_software", "arguments": {"host_id": "host1", "query": "rt_edr"}},
+        )
+    assert "private" not in str(result)
+    if expected == "error":
+        assert result["isError"]
+        return
+    page = result["structuredContent"]
+    assert page["total"] == int(expected == "found")
+    assert page["inventory_status"] == expected
+    assert page["inventory_count"] == int(expected != "no_data")
+    if expected == "found":
+        assert page["items"][0]["DisplayVersion"] == "3.4"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("query", "names"),
+    [
+        ("RT EDR", ["avd", "avd-1.3.0-redos.x86_64"]),
+        ("avd.service", ["avd", "avd-1.3.0-redos.x86_64"]),
+        ("avd", ["avd", "avd-1.3.0-redos.x86_64"]),
+        ("Example Ltd", ["Some Agent"]),
+        ("package-tools", ["Some Agent"]),
+    ],
+)
+async def test_registry_linux_package_and_windows_publisher(query: str, names: list[str]) -> None:
+    def backend(request: httpx.Request) -> httpx.Response:
+        apps = [
+            {"DisplayName": name, "DisplayVersion": "1.3.0"}
+            for name in ("avd", "avd-1.3.0-redos.x86_64", "AVD Manager", "javdoc", "avdaemon")
+        ]
+        apps.append(
+            {"DisplayName": "Some Agent", "Publisher": "Example Ltd", "ProductID": "package-tools"}
+        )
+        value = "abc" if request.url.path.endswith("StartSession") else {"GNRL_EA_PARAM_1": apps}
+        return httpx.Response(200, json={"PxgRetVal": value})
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {"name": "list_host_software", "arguments": {"host_id": "host1", "query": query}},
+        )
+    assert [row["DisplayName"] for row in result["structuredContent"]["items"]] == names
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("query", "filename"), [("avd.service", "avd"), ("WinSvc", "WinSvc.exe")])
+async def test_service_binary_search_scopes_file_evidence_to_host(
+    query: str, filename: str
+) -> None:
+    released = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "SrvView.ResetIterator":
+                assert payload["wstrViewName"] == "ACHostExeFilesSrvViewName"
+                assert payload["wstrFilter"].startswith('(&(HOST_NAME="id-1")(|')
+                assert (
+                    f'(FILE_NONEMPTY_NAME="*{query.removesuffix(".service")}*")'
+                    in payload["wstrFilter"]
+                )
+                assert "FILE_PATH" not in payload["vecFieldsToReturn"]
+                body = {"wstrIteratorId": "files"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": 2}
+            case "SrvView.GetRecordRange":
+                assert payload["nStart"] == payload["nEnd"] == 0
+                row = {
+                    "FILE_NONEMPTY_NAME": filename,
+                    "FILE_VERSIONRAW": "1.0",
+                    "PRODUCT_VERSIONRAW": "2.0",
+                    "LAST_START_TIME": {"type": "datetime", "value": "2026-10-10T00:00:00Z"},
+                    "FILE_PATH": "private",
+                }
+                body = {"pRecords": {"KLCSP_ITERATOR_ARRAY": [row]}}
+            case "SrvView.ReleaseIterator":
+                released.append(payload["wstrIteratorId"])
+                body = {}
+            case "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(method)
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "search_host_executables",
+                "arguments": {"host_id": "id-1", "query": query, "limit": 1},
+            },
+        )
+    page = result["structuredContent"]
+    assert page["next_offset"] == 1
+    assert page["items"] == [
+        {
+            "FILE_NONEMPTY_NAME": filename,
+            "FILE_VERSIONRAW": "1.0",
+            "PRODUCT_VERSIONRAW": "2.0",
+            "LAST_START_TIME": "2026-10-10T00:00:00Z",
+        }
+    ]
+    assert page["service_state"] == "unavailable"
+    assert released == ["files"]

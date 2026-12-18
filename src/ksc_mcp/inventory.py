@@ -1,7 +1,7 @@
 import re
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -17,6 +17,10 @@ HOST_FIELDS = (
     *HOST_NAMES,
     HOST_GROUP_ID,
     "KLHST_WKS_OS_NAME",
+    "KLHST_WKS_PTYPE",
+    "KLHST_WKS_OS_VER_MAJOR",
+    "KLHST_WKS_OS_VER_MINOR",
+    "KLHST_WKS_OS_RELEASE_ID",
     "KLHST_WKS_OS_BUILD_NUMBER",
     "KLHST_WKS_CPU_ARCH",
     "KLHST_WKS_LAST_NAGENT_CONNECTED",
@@ -62,19 +66,48 @@ VULNERABILITY_FIELDS = (
 )
 TASK_FIELDS = ("strTask", "txtDisplayName", "TASK_NAME", "TASKID_PRODUCT_NAME")
 SOFTWARE_FIELDS = ("ProductID", "DisplayName", "DisplayVersion", "Publisher", "InstallDate")
+EXECUTABLE_FIELDS = (
+    "FILE_NONEMPTY_NAME",
+    "FILE_NAME",
+    "PRODUCT_NAME",
+    "ORGANIZATION_NAME",
+    "FILE_VERSIONRAW",
+    "PRODUCT_VERSIONRAW",
+    "LAST_START_TIME",
+    "LAUNCH_COUNT",
+    "HST_FILE_ID",
+)
 FIND_LIFETIME = 60
 HOST_CHUNK_SIZE = 100
 VIEW_CHUNK_SIZE = 1000
 MAX_CONCURRENT_HOST_REQUESTS = 8
 MULTIFACTOR_NAMES = ("multifactor", "мультифактор")
 RT_EDR_NAMES = ("rtedr", "solaredr", "ртедр", "ртedr")
+AVD_PACKAGE = r"^\s*avd(?:[-_]\d\S*|:(?:amd64|arm64|i386)|\.(?:x86_64|aarch64))?\s*$"
 SOFTWARE_FAMILIES = {
+    ("avd",): re.compile(AVD_PACKAGE, re.IGNORECASE),
     MULTIFACTOR_NAMES: re.compile(r"(?<![^\W_])(?:multifactor|мультифактор)", re.IGNORECASE),
     RT_EDR_NAMES: re.compile(
-        r"(?<![^\W_])(?:(?:rt|рт)(?:[\W_]*protect)?|solar)[\W_]*(?:edr|едр)",
+        AVD_PACKAGE + r"|(?<![^\W_])(?:(?:rt|рт)(?:[\W_]*protect)?|solar)[\W_]*(?:edr|едр)",
         re.IGNORECASE,
     ),
 }
+
+
+def linux_kernel_version(row: JsonObject) -> str | None:
+    platform = row.get("KLHST_WKS_PTYPE")
+    if platform != 6 and not (
+        platform is None and str(row.get("KLHST_WKS_OS_NAME")).casefold() == "linux"
+    ):
+        return None
+    major = row.get("KLHST_WKS_OS_VER_MAJOR")
+    minor = row.get("KLHST_WKS_OS_VER_MINOR")
+    if type(major) is not int or type(minor) is not int:
+        return None
+    # KSC packs two version components into each integer. Ignore unknown / sentinel pairs.
+    if not (256 <= major < 65535 and 0 <= minor < 65535):
+        return None
+    return ".".join(map(str, (*divmod(major, 256), *divmod(minor, 256))))
 
 
 class HostIdentity(BaseModel):
@@ -86,6 +119,13 @@ class HostIdentity(BaseModel):
     group_id: int | None = None
     operating_system: str | None = None
     os_build: int | None = None
+    os_version_major: int | None = None
+    os_version_minor: int | None = None
+    os_release_id: int | None = None
+    linux_kernel_version: str | None = None
+    os_name: str | None = None
+    os_version: str | None = None
+    os_manufacturer: str | None = None
     last_agent_connection: str | None = None
 
     @classmethod
@@ -99,6 +139,10 @@ class HostIdentity(BaseModel):
             group_id=row.get(HOST_GROUP_ID),
             operating_system=row.get("KLHST_WKS_OS_NAME"),
             os_build=row.get("KLHST_WKS_OS_BUILD_NUMBER"),
+            os_version_major=row.get("KLHST_WKS_OS_VER_MAJOR"),
+            os_version_minor=row.get("KLHST_WKS_OS_VER_MINOR"),
+            os_release_id=row.get("KLHST_WKS_OS_RELEASE_ID"),
+            linux_kernel_version=linux_kernel_version(row),
             last_agent_connection=row.get("KLHST_WKS_LAST_NAGENT_CONNECTED"),
         )
 
@@ -108,6 +152,15 @@ class Page(BaseModel):
     total: int
     offset: int
     next_offset: int | None
+
+
+class ExecutablePage(Page):
+    service_state: Literal["unavailable"] = "unavailable"
+
+
+class SoftwarePage(Page):
+    inventory_count: int
+    inventory_status: Literal["found", "not_found", "no_data"]
 
 
 def next_page_offset(offset: int, count: int, total: int) -> int | None:
@@ -339,6 +392,27 @@ class Inventory:
             method,
         )
 
+    async def os_details(self, host_id: str) -> JsonObject:
+        method = "HostGroup.SS_Read"
+        result = await self.session.result(
+            method,
+            strHostName=host_id,
+            strType="SS_PRODINFO",
+            strProduct=".core",
+            strVersion=".independent",
+            strSection="KLHINF",
+        )
+        fields = as_object(result, method)
+        return {
+            key: value.strip()
+            for key, name in (
+                ("os_name", "OS Name"),
+                ("os_version", "OS Version"),
+                ("os_manufacturer", "OS Manufacturer"),
+            )
+            if isinstance(value := fields.get(name), str) and value.strip()
+        }
+
     async def group(self, group_id: int) -> JsonObject:
         method = "HostGroup.GetGroupInfoEx"
         result = await self.session.result(
@@ -407,20 +481,71 @@ class Inventory:
             limit=limit,
         )
 
-    async def software(self, host_id: str, query: str | None, offset: int, limit: int) -> Page:
-        items = filter_software(await self.software_inventory(host_id), query)
-        return take_page(items[offset : offset + limit], offset, len(items))
+    async def executables(
+        self, host_id: str, query: str, offset: int, limit: int
+    ) -> ExecutablePage:
+        term = re.sub(r"\.service$", "", query.strip(), flags=re.IGNORECASE)
+        match = "".join(
+            text_filter(field, term, contains=True)
+            for field in ("FILE_NONEMPTY_NAME", "FILE_NAME", "PRODUCT_NAME")
+        )
+        page = await self.view(
+            "ACHostExeFilesSrvViewName",
+            EXECUTABLE_FIELDS,
+            filter_text=f"(&{text_filter('HOST_NAME', host_id)}(|{match}))",
+            sort=("FILE_NONEMPTY_NAME", "HST_FILE_ID"),
+            offset=offset,
+            limit=limit,
+        )
+        return ExecutablePage(
+            items=[select(row, EXECUTABLE_FIELDS) for row in page.items],
+            total=page.total,
+            offset=offset,
+            next_offset=page.next_offset,
+        )
+
+    async def software(
+        self, host_id: str, query: str | None, offset: int, limit: int
+    ) -> SoftwarePage:
+        inventory = await self.software_inventory(host_id)
+        items = filter_software(inventory, query)
+        page = take_page(items[offset : offset + limit], offset, len(items))
+        return SoftwarePage(
+            **page.model_dump(),
+            inventory_count=len(inventory),
+            inventory_status="found" if items else "not_found" if inventory else "no_data",
+        )
 
     async def software_inventory(self, host_id: str) -> list[JsonObject]:
         method = "InventoryApi.GetHostInvProducts"
         result = await self.session.result(method, szwHostId=host_id, pParams=None)
         if result is None:
             return []
-        entries = as_object(result, method).get("KLEVP_EA_PARAM_1")
+        container = as_object(result, method)
+        if not container:
+            return []
+        # KSC documentation names the parameter KLEVP, some servers serialize it as GNRL.
+        keys = ("GNRL_EA_PARAM_1", "KLEVP_EA_PARAM_1")
+        if not any(key in container for key in keys):
+            raise KscError(f"Unrecognized software inventory container in {method}")
+        entries = container.get("GNRL_EA_PARAM_1")
+        if entries is None or entries == [] or entries == {}:
+            entries = container.get("KLEVP_EA_PARAM_1")
+        if entries is None:
+            return []
         if isinstance(entries, dict):
-            entries = list(entries.values())
-        rows = as_rows(entries if entries is not None else [], method)
-        items = [select(row, SOFTWARE_FIELDS) for row in rows]
+            entries = [entries] if "DisplayName" in entries else list(entries.values())
+        rows = as_rows(entries, method)
+        items = [
+            {
+                key: value
+                for key, value in select(row, SOFTWARE_FIELDS).items()
+                if isinstance(value, str)
+            }
+            for row in rows
+        ]
+        if items and not any(item.get("DisplayName", "").strip() for item in items):
+            raise KscError(f"Missing software names in {method}")
         items.sort(
             key=lambda row: tuple(str(row.get(field, "")).casefold() for field in SOFTWARE_FIELDS)
         )
@@ -482,18 +607,20 @@ def filter_software(rows: list[JsonObject], query: str | None) -> list[JsonObjec
             for row in rows
             if isinstance(name := row.get("DisplayName"), str) and pattern.search(name)
         ]
-    items = []
-    for row in rows:
-        name = row.get("DisplayName")
-        if isinstance(name, str) and any(term in normalize(name) for term in names):
-            items.append(row)
-    return items
+    return [
+        row
+        for row in rows
+        if any(
+            isinstance(value := row.get(field), str) and names[0] in normalize(value)
+            for field in ("DisplayName", "Publisher", "ProductID")
+        )
+    ]
 
 
 def software_search_terms(query: str | None) -> tuple[str, ...]:
     if query is None:
         return ()
-    term = normalize(query)
+    term = normalize(query.strip().casefold().removesuffix(".service"))
     if not term:
         raise ValueError("Software search must contain letters or digits")
     if term in MULTIFACTOR_NAMES:

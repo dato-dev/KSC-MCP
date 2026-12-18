@@ -38,7 +38,7 @@ from .incidents import (
     build_incident_card,
     list_incident_page,
 )
-from .inventory import Inventory, Page
+from .inventory import ExecutablePage, Inventory, Page, SoftwarePage
 from .logging import configure_logging, elapsed_ms
 from .protection_report import (
     DEFAULT_PROTECTION_PAGE_SIZE,
@@ -227,6 +227,8 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         next_candidate_offset as candidate_offset to see more exact matches for the same query.
         Managed product versions include the KSC Network Agent. Multifactor and RT EDR come from
         software inventory. The card includes group policies, host profiles and running local tasks.
+        For OS or kernel questions use host.os_name, os_version and linux_kernel_version
+        (numeric KSC version, not a distribution or full uname string). Report missing data.
         Request hardware or current vulnerabilities with the optional flags.
         """
         async with inventory("get_host_card") as ksc:
@@ -402,16 +404,32 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
     @mcp.tool(annotations=read_only)
     async def list_host_software(
         host_id: EntityId, query: Search | None = None, offset: Offset = 0, limit: Limit = 25
-    ) -> Page:
+    ) -> SoftwarePage:
         """Read installed applications and their DisplayVersion from the KSC software registry.
 
         Resolve the computer with search_hosts and pass its internal host_id. When the user
         names a specific application, search for its name (e.g. "Агент RT Protect EDR").
-        Family queries like RT EDR also match RT Protect EDR and Solar EDR. Report the
-        recorded DisplayVersion, or say it is unavailable if KSC omitted it.
+        Search display name, publisher or product ID. RT EDR includes RT Protect EDR,
+        Solar EDR and the Linux avd package. Report DisplayVersion when present. no_data
+        means KSC returned no inventory, not proof of absence. For service binaries or
+        missing software data, try search_host_executables with the binary name.
         """
         async with inventory("list_host_software") as ksc:
             return await ksc.software(host_id, query, offset, limit)
+
+    @mcp.tool(annotations=read_only)
+    async def search_host_executables(
+        host_id: EntityId, query: Search, offset: Offset = 0, limit: Limit = 25
+    ) -> ExecutablePage:
+        """Find application or service binaries recorded by KSC on a Windows or Linux host.
+
+        Use a file or product name, e.g. avd, avd.service or WinSvc.exe. For installed
+        package versions use list_host_software first. File and product versions here
+        describe observed files. LAST_START_TIME is historical. KSC file records cannot
+        confirm service registration, current state or absence.
+        """
+        async with inventory("search_host_executables") as ksc:
+            return await ksc.executables(host_id, query, offset, limit)
 
     @mcp.tool(annotations=read_only)
     async def report_group_protection(
@@ -482,7 +500,8 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         """Report inventoried Multifactor and RT EDR component versions across a KSC group.
 
         Find group_id with list_groups. By default include descendant groups and both products.
-        Set product to multifactor or rt_edr to report one family.
+        Set product to multifactor or rt_edr (includes Linux avd) to report one family.
+        For a single computer prefer list_host_software. no_data leaves installation unknown.
         Only host details are paginated. Coverage and version counts cover the full scope.
         """
         async with inventory("report_group_software_versions") as ksc:

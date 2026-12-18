@@ -9,6 +9,8 @@ HTTP, и по `PxgError`. [Протокол и примеры JSON](https://supp
 | Данные | API KSC 15 |
 | --- | --- |
 | Хосты, группы, версия KSC | `HostGroup.FindHosts`, `FindGroups`, `GetHostInfo`, `GetStaticInfo`. [HostGroup](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00519.html) |
+| ОС и ядро | `HostGroup.FindHosts` и `GetHostInfo` возвращают [атрибуты платформы, сборки и версии](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00011.html). На [Linux (тип 6)](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00276.html) два поля версии кодируют четыре числа. [Правило распаковки в документации 15.4](https://support.kaspersky.com/help/KSC/15.4/KSCAPI/a00406.html). Для карточки [HostGroup.SS_Read](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00519_aad22bccb30793b8aa7cd4e2d3a3f513c.html) читает только [SS_PRODINFO / .core / .independent / KLHINF](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00017.html). Имя, производитель и версия ОС необязательны. |
+| Наблюдавшиеся файлы | [ACHostExeFilesSrvViewName](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00148.html) связывает `HOST_NAME` с файлом, версиями и последним запуском. Покрытие зависит от данных контроля программ. Статус службы недоступен. Полный путь и сертификаты исключены. |
 | Оборудование хоста | `SrvView` → `HWInvPCSrvViewName`, привязка по `KLHST_WKS_HOSTNAME`. CPU имеет отдельные поля для частоты, числа ядер и потоков. Значения `dev_xpar2` и `dev_xpar3` зависят от типа устройства. [Поля конфигурации](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00310.html) |
 | Политики | `Policy.GetEffectivePoliciesForGroup` возвращает активные и roaming-политики, влияющие на группу. `KLPOL_INHERITED` показывает наследование. `KLPOL_PROFILE_HST` добавляет наблюдаемые активные профили хоста. [Эффективные политики](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00559_a212d970469eda6f4449e224e845f52e8.html), [активные профили](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00172.html) |
 | Задачи | `HostTasksSrvView` привязывает локальную задачу к хосту и отдаёт её состояние. `GroupTasksSrvView` включает задачи вышестоящих групп и суммарный прогресс. Для определения статуса отдельного узла внутри групповой задачи предусмотрен итератор статусов `Tasks.ResetHostIteratorForTaskStatusEx`. [Локальные задачи](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00323.html), [групповые задачи](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00327.html), [статус на узлах](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00588_a6bcfb502e372e359915334fd90ad3bdb.html) |
@@ -20,10 +22,21 @@ HTTP, и по `PxgError`. [Протокол и примеры JSON](https://supp
 | Версии ПО в группе | `HostGroup.FindHosts` выбирает хосты по прямой группе или по группе-предку и возвращает `grp_full_name`. Отчёт сопоставляет эту выборку с результатами `GetHostInvProducts` для каждого хоста. [Поля хоста](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00011.html), [фильтр по группе-предку](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00013.html) |
 | Управляемые продукты и компоненты | `GetHostProducts` даёт имя продукта и ключ версии, `GetComponentsForProductOnHost` — компоненты. Их версии состоят из четырёх 16-битных частей. [Продукты](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00519_a3462eed9c19e7c832333a09301a044aa.html), [компоненты](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00304.html) |
 
+## Источники записей ПО
+
+В описании `GetHostInvProducts` указан `KLEVP_EA_PARAM_1`, в
+[структуре HostProducts клиента go-ksc](https://pkg.go.dev/github.com/pixfid/go-ksc/kaspersky#HostProducts)
+используется `GNRL_EA_PARAM_1`. Поддерживаются оба ключа. Неизвестный непустой
+контейнер считается ошибкой. Для хоста важна привязка к внутреннему ID.
+[InvSrvViewName](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00144.html)
+содержит общий каталог с количеством хостов. Одно присутствие версии в каталоге
+не подтверждает её установку на конкретном устройстве.
+
 ## Интерпретация данных
 
 - Для Мультифактора можно искать конкретный компонент, например `MULTIFACTOR Logon`.
-  Для RT EDR поиск проверяет варианты написания RT EDR, RT Protect EDR и Solar EDR. Сопоставьте
+  Для RT EDR поиск проверяет варианты написания RT EDR, RT Protect EDR, Solar EDR
+  и [Linux-пакет avd](https://rt-ib.ru/docs/Руководство%20Пользователя%20RT%20Protect%20EDR.pdf#page=28). Сопоставьте
   название и издателя с записью в вашем реестре ПО. Источник версии — последняя
   инвентаризация конкретного хоста. [MULTIFACTOR Logon](https://multifactor.ru/docs/windows-logon-2fa/), [Solar EDR](https://rt-solar.ru/services/edr/documentation/)
 - Пустые результаты по ПО, оборудованию и уязвимостям требуют сверки с датой

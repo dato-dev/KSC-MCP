@@ -14,6 +14,7 @@ class HostCard(BaseModel):
     host: HostIdentity
     group: JsonObject | None
     managed_products: list[JsonObject] | None
+    software_inventory_count: int | None
     third_party_software_versions: dict[str, list[JsonObject]] | None
     effective_policies: list[JsonObject] | None
     active_policy_profiles: Page | None
@@ -76,6 +77,9 @@ async def build_host_card(
         unavailable.extend(("group", "effective_policies"))
 
     host_id = host.host_id
+    os_details = await read("os_details", inventory.os_details(host_id))
+    if os_details:
+        host = host.model_copy(update=os_details)
     products = await read("managed_products", inventory.products(host_id))
     software = await read("third_party_software_versions", inventory.software_inventory(host_id))
     versions = (
@@ -108,6 +112,7 @@ async def build_host_card(
             host=host,
             group=group,
             managed_products=products,
+            software_inventory_count=len(software) if software is not None else None,
             third_party_software_versions=versions,
             effective_policies=policies,
             active_policy_profiles=profiles,
