@@ -1,4 +1,3 @@
-from collections.abc import Iterable
 from io import BytesIO
 
 from xlsxwriter import Workbook
@@ -6,6 +5,7 @@ from xlsxwriter.format import Format
 from xlsxwriter.worksheet import Worksheet
 
 from .software_report import INVENTORY_STATUSES, GroupSoftwareReport
+from .workbook import workbook_formats, write_row
 
 PRODUCT_LABELS = {"multifactor": "Мультифактор", "rt_edr": "RT EDR"}
 STATUS_LABELS = {
@@ -14,24 +14,6 @@ STATUS_LABELS = {
     "no_data": "Нет данных",
     "error": "Ошибка запроса",
 }
-
-
-def write_row(
-    sheet: Worksheet,
-    row: int,
-    values: Iterable[str | int | None],
-    style: Format | None = None,
-) -> None:
-    for column, value in enumerate(values):
-        if isinstance(value, str):
-            # Inventory text may look like an Excel formula or an automatic hyperlink.
-            status = sheet.write_string(row, column, value, style)
-        elif value is not None:
-            status = sheet.write_number(row, column, value, style)
-        else:
-            continue
-        if status != 0:
-            raise ValueError("Report data exceeds the Excel cell or worksheet limits")
 
 
 def write_summary(
@@ -120,8 +102,7 @@ def write_hosts(sheet: Worksheet, report: GroupSoftwareReport, header: Format) -
 def build_software_workbook(report: GroupSoftwareReport) -> bytes:
     buffer = BytesIO()
     with Workbook(buffer, {"constant_memory": True}) as workbook:
-        title = workbook.add_format({"bold": True, "font_size": 14, "font_color": "#234556"})
-        header = workbook.add_format({"bold": True, "bg_color": "#234556", "font_color": "#FFFFFF"})
+        title, header = workbook_formats(workbook)
         write_summary(workbook.add_worksheet("Сводка по версиям"), report, title, header)
         write_hosts(workbook.add_worksheet("Хосты"), report, header)
     return buffer.getvalue()

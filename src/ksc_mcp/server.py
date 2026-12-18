@@ -20,6 +20,15 @@ from starlette.datastructures import URL
 from .host_card import HostCardResult, build_host_card
 from .inventory import Inventory, Page
 from .logging import configure_logging, elapsed_ms
+from .protection_report import (
+    DEFAULT_PROTECTION_PAGE_SIZE,
+    DEFAULT_STALE_AFTER_HOURS,
+    GroupProtectionReport,
+    Hours,
+    ProtectionFilters,
+    group_protection_report,
+)
+from .protection_workbook import build_protection_workbook
 from .report_exports import (
     EXPORT_PATH,
     EXPORT_PATH_PATTERN,
@@ -51,6 +60,12 @@ class SoftwareReportExport(BaseModel):
     report: GroupSoftwareReport
 
 
+class ProtectionReportExport(BaseModel):
+    download_url: str
+    expires_in_seconds: int
+    report: GroupProtectionReport
+
+
 def is_export_request(request: Request) -> bool:
     root = request.scope.get("root_path", "").rstrip("/")
     path = request.scope["path"]
@@ -65,9 +80,30 @@ def secure_export_url(url: URL) -> bool:
     )
 
 
+def export_base_url(ctx: Context) -> URL:
+    request = ctx.request_context.request
+    if not isinstance(request, Request):
+        raise ValueError("Excel download links require the MCP HTTP transport")
+    base_url = request.base_url
+    if (
+        not base_url.hostname
+        or request.headers.get("host") != base_url.netloc
+        or base_url.username is not None
+        or base_url.query
+        or base_url.fragment
+    ):
+        raise ValueError("The MCP request has an invalid origin for a download link")
+    if not secure_export_url(base_url):
+        raise ValueError("Excel downloads require HTTPS outside loopback")
+    return base_url
+
+
 def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> None:
     read_only = ToolAnnotations(
         readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+    create_export = ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
     )
     export_slots = CapacityLimiter(2)
 
@@ -94,6 +130,13 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
     async def inventory(tool_name: str) -> AsyncGenerator[Inventory]:
         async with tool_activity(tool_name), client.session() as session:
             yield Inventory(session)
+
+    async def download_url[T](
+        base_url: URL, filename: str, builder: Callable[[T], bytes], report: T
+    ) -> str:
+        content = await to_thread.run_sync(builder, report)
+        token = exports.save(filename, content)
+        return urljoin(str(base_url), f"{EXPORT_PATH.lstrip('/')}/{token}")
 
     @mcp.tool(annotations=read_only)
     async def get_ksc_server_info() -> JsonObject:
@@ -207,6 +250,64 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
             return await ksc.software(host_id, query, offset, limit)
 
     @mcp.tool(annotations=read_only)
+    async def report_group_protection(
+        group_id: GroupId,
+        include_subgroups: bool = True,
+        stale_after_hours: Hours = DEFAULT_STALE_AFTER_HOURS,
+        filters: ProtectionFilters | None = None,
+        offset: Offset = 0,
+        limit: Limit = DEFAULT_PROTECTION_PAGE_SIZE,
+    ) -> GroupProtectionReport:
+        """Report KSC protection statuses, reasons, agent contact, database age and EDR state.
+
+        The summary covers all hosts in the group. Filters and pagination affect host details only.
+        Freshness uses the selected age threshold; actual KSC status reasons are preserved.
+        """
+        async with inventory("report_group_protection") as ksc:
+            return await group_protection_report(
+                ksc,
+                group_id,
+                include_subgroups=include_subgroups,
+                stale_after_hours=stale_after_hours,
+                filters=filters or ProtectionFilters(),
+                offset=offset,
+                limit=limit,
+            )
+
+    @mcp.tool(annotations=create_export)
+    async def export_group_protection(
+        group_id: GroupId,
+        ctx: Context,
+        include_subgroups: bool = True,
+        stale_after_hours: Hours = DEFAULT_STALE_AFTER_HOURS,
+        filters: ProtectionFilters | None = None,
+    ) -> ProtectionReportExport:
+        """Create an Excel protection report and a preview from the same KSC scan.
+
+        Include the complete filtered host selection and the unfiltered group summary in XLSX.
+        The download link expires after ten minutes.
+        """
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_group_protection"), export_slots:
+            async with client.session() as session:
+                report = await group_protection_report(
+                    Inventory(session),
+                    group_id,
+                    include_subgroups=include_subgroups,
+                    stale_after_hours=stale_after_hours,
+                    filters=filters or ProtectionFilters(),
+                    offset=0,
+                    limit=None,
+                )
+            return ProtectionReportExport(
+                download_url=await download_url(
+                    base_url, f"ksc-protection-{group_id}.xlsx", build_protection_workbook, report
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+                report=report.first_host_page(),
+            )
+
+    @mcp.tool(annotations=read_only)
     async def report_group_software_versions(
         group_id: GroupId,
         product: ProductSelection = "both",
@@ -230,11 +331,7 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
                 limit=limit,
             )
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
-        )
-    )
+    @mcp.tool(annotations=create_export)
     async def export_group_software_versions(
         group_id: GroupId,
         ctx: Context,
@@ -245,20 +342,7 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
 
         Share the downloaded file with colleagues. The download link expires after ten minutes.
         """
-        request = ctx.request_context.request
-        if not isinstance(request, Request):
-            raise ValueError("Excel download links require the MCP HTTP transport")
-        base_url = request.base_url
-        if (
-            not base_url.hostname
-            or request.headers.get("host") != base_url.netloc
-            or base_url.username is not None
-            or base_url.query
-            or base_url.fragment
-        ):
-            raise ValueError("The MCP request has an invalid origin for a download link")
-        if not secure_export_url(base_url):
-            raise ValueError("Excel downloads require HTTPS outside loopback")
+        base_url = export_base_url(ctx)
         async with tool_activity("export_group_software_versions"), export_slots:
             async with client.session() as session:
                 report = await group_software_report(
@@ -269,10 +353,10 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
                     offset=0,
                     limit=None,
                 )
-            content = await to_thread.run_sync(build_software_workbook, report)
-            token = exports.save(f"ksc-software-{group_id}.xlsx", content)
             return SoftwareReportExport(
-                download_url=urljoin(str(base_url), f"{EXPORT_PATH.lstrip('/')}/{token}"),
+                download_url=await download_url(
+                    base_url, f"ksc-software-{group_id}.xlsx", build_software_workbook, report
+                ),
                 expires_in_seconds=EXPORT_TTL_SECONDS,
                 report=report.first_host_page(),
             )

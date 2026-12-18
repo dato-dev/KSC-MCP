@@ -2,6 +2,7 @@ import json
 import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from io import BytesIO, StringIO
 from typing import Any
 from urllib.parse import urlsplit
@@ -82,10 +83,11 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 16
-        assert [tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]] == [
+        assert len(tools) == 18
+        assert {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]} == {
             "export_group_software_versions",
-        ]
+            "export_group_protection",
+        }
         search = next(tool for tool in tools if tool["name"] == "search_hosts")
         assert search["inputSchema"]["properties"]["limit"]["maximum"] == 100
         invalid = await rpc(
@@ -97,6 +99,267 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
             },
         )
         assert invalid["isError"]
+
+
+@pytest.fixture
+def protection_backend(request: pytest.FixtureRequest) -> Callable[[httpx.Request], httpx.Response]:
+    recent = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    hosts = [
+        {
+            "KLHST_WKS_HOSTNAME": "host-a",
+            "KLHST_WKS_DN": "srv-a",
+            "KLHST_WKS_FQDN": "srv-a.example.org",
+            "KLHST_WKS_GROUPID": 7,
+            "grp_full_name": "Managed/Servers",
+            "KLHST_WKS_STATUS_ID": 1,
+            "KLHST_WKS_STATUS_MASK": (1 << 7) | (1 << 8),
+            "KLHST_WKS_STATUS": 1 << 2,
+            "KLHST_WKS_LAST_NAGENT_CONNECTED": {"type": "datetime", "value": old},
+            "KLHST_WKS_LAST_INFOUDATE": old,
+            "KLHST_WKS_RTP_AV_BASES_TIME": old,
+            "KLHST_WKS_NAG_VERSION": "15.0.0.12912",
+            "KLHST_WKS_RTP_AV_VERSION": "12.5",
+            "KLHST_WKS_RTP_STATE": 1,
+            "KLHST_WKS_EDR_STATUS": 9,
+        },
+        {
+            "KLHST_WKS_HOSTNAME": "host-b",
+            "KLHST_WKS_GROUPID": 8,
+            "grp_full_name": "Managed/Servers/SQL",
+            "KLHST_WKS_STATUS_ID": 2,
+            "KLHST_WKS_STATUS_MASK": -(1 << 31) | (1 << 4) | (1 << 7),
+            "KLHST_WKS_STATUS": (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4),
+            "KLHST_WKS_LAST_NAGENT_CONNECTED": recent,
+            "KLHST_WKS_LAST_INFOUDATE": recent,
+            "KLHST_WKS_RTP_AV_BASES_TIME": recent,
+            "KLHST_WKS_RTP_STATE": 7,
+            "KLHST_WKS_EDR_STATUS": 4,
+        },
+        {
+            "KLHST_WKS_HOSTNAME": "host-c",
+            "KLHST_WKS_GROUPID": 8,
+            "grp_full_name": "Managed/Servers/SQL",
+            "KLHST_WKS_LAST_INFOUDATE": "unavailable-time",
+        },
+    ]
+    for i in range(3, getattr(request, "param", 3)):
+        hosts.append(
+            {
+                "KLHST_WKS_HOSTNAME": f"host-{i:02d}",
+                "KLHST_WKS_GROUPID": 8,
+                "grp_full_name": "Managed/Servers/SQL",
+                "KLHST_WKS_STATUS_ID": 0,
+                "KLHST_WKS_STATUS_MASK": 0,
+            }
+        )
+    selected = hosts
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        nonlocal selected
+        method = request.url.path.rsplit("/", 1)[-1]
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "abc"}
+            case "HostGroup.GetGroupInfoEx":
+                assert payload["nGroupId"] == 7
+                body = {"PxgRetVal": {"grp_full_name": "Managed/Servers"}}
+            case "HostGroup.FindHosts":
+                assert {
+                    "KLHST_WKS_STATUS_ID",
+                    "KLHST_WKS_STATUS_MASK",
+                    "KLHST_WKS_RTP_STATE",
+                    "KLHST_WKS_EDR_STATUS",
+                    "KLHST_WKS_LAST_INFOUDATE",
+                    "grp_full_name",
+                } <= set(payload["vecFieldsToReturn"])
+                filter_text = payload["wstrFilter"]
+                if filter_text == "(KLHST_WKS_GROUPID=7)":
+                    selected = hosts[:1]
+                else:
+                    assert filter_text == "(|(KLHST_WKS_GROUPID=7)(KLHST_WKS_GROUPID_GP=7))"
+                    selected = hosts
+                body = {"strAccessor": "host-search", "PxgRetVal": len(selected)}
+            case "ChunkAccessor.GetItemsChunk":
+                start = payload["nStart"]
+                stop = start + payload["nCount"]
+                body = {
+                    "pChunk": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {"type": "params", "value": row} for row in selected[start:stop]
+                        ]
+                    }
+                }
+            case "Session.EndSession" | "ChunkAccessor.Release":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method: {method}")
+        return httpx.Response(200, json=body)
+
+    return backend
+
+
+@pytest.mark.anyio
+async def test_protection_report_distinguishes_status_reasons_and_stale_observations(
+    protection_backend: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    async with mcp_client(protection_backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_protection",
+                "arguments": {
+                    "group_id": 7,
+                    "limit": 1,
+                    "filters": {"reason_bit": 7},
+                },
+            },
+        )
+        later = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_protection",
+                "arguments": {
+                    "group_id": 7,
+                    "offset": 1,
+                    "limit": 1,
+                    "filters": {"reason_bit": 7},
+                },
+            },
+        )
+        unknown = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_protection",
+                "arguments": {
+                    "group_id": 7,
+                    "filters": {"status": "unknown"},
+                },
+            },
+        )
+        direct = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_protection",
+                "arguments": {
+                    "group_id": 7,
+                    "include_subgroups": False,
+                },
+            },
+        )
+        relaxed = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_protection",
+                "arguments": {
+                    "group_id": 7,
+                    "stale_after_hours": 96,
+                    "filters": {"bases_quality": "fresh"},
+                },
+            },
+        )
+
+    report = result["structuredContent"]
+    assert report["total_hosts"] == 3
+    assert report["matched_hosts"] == 2
+    assert report["next_offset"] == 1
+    summary = report["summary"]
+    assert summary["status_counts"] == {"ok": 0, "critical": 1, "warning": 1, "unknown": 1}
+    assert {row["bit"]: row["host_count"] for row in summary["reason_counts"]} == {
+        4: 1,
+        7: 2,
+        8: 1,
+        31: 1,
+    }
+    assert summary["reasons_unavailable_hosts"] == 1
+    assert summary["agent_contact_quality_counts"] == {"fresh": 1, "stale": 1, "unknown": 1}
+    assert summary["component_status_counts"]["edr"] == {"running": 1, "failed": 1, "unknown": 1}
+    detail = report["hosts"][0]
+    assert detail["host"]["fqdn"] == "srv-a.example.org"
+    assert detail["status"] == "critical"
+    assert detail["agent_state"] == "inactive"
+    assert detail["host_info"]["quality"] == "stale"
+    assert detail["antivirus_bases"]["quality"] == "stale"
+    assert detail["rtp"]["state"] == "stopped"
+    assert detail["agent_version"] == "15.0.0.12912"
+    assert detail["protection_version"] == "12.5"
+    second = later["structuredContent"]
+    assert second["summary"] == summary
+    assert second["hosts"][0]["group_path"] == "Managed/Servers/SQL"
+    assert second["hosts"][0]["rtp"]["state"] == "running_recommended_settings"
+    assert second["hosts"][0]["reasons"][-1] == {"bit": 31, "reason": "unknown_reason"}
+    assert second["next_offset"] is None
+    missing = unknown["structuredContent"]["hosts"][0]
+    assert missing["reasons"] is None
+    assert missing["agent_contact"]["quality"] == "unknown"
+    assert missing["host_info"]["quality"] == "unknown"
+    assert missing["components"]["edr"]["code"] is None
+    direct_report = direct["structuredContent"]
+    assert direct_report["total_hosts"] == 1
+    assert direct_report["summary"]["status_counts"]["critical"] == 1
+    renewed = relaxed["structuredContent"]
+    assert renewed["matched_hosts"] == 2
+    assert renewed["summary"]["antivirus_bases_quality_counts"]["fresh"] == 2
+    assert renewed["summary"]["reason_counts"] == summary["reason_counts"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("protection_backend", [28], indirect=True)
+async def test_protection_export_has_all_hosts_and_summary_from_one_scan(
+    protection_backend: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    scans = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/HostGroup.FindHosts"):
+            scans.append(1)
+        return protection_backend(request)
+
+    async with mcp_client(backend, base_url="https://mcp.example.org") as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "export_group_protection",
+                "arguments": {"group_id": 7},
+            },
+        )
+        exported = result["structuredContent"]
+        response = await client.get(exported["download_url"])
+    assert response.status_code == 200
+    assert response.headers["Content-Disposition"] == 'attachment; filename="ksc-protection-7.xlsx"'
+    assert len(scans) == 1
+    report = exported["report"]
+    assert report["total_hosts"] == report["matched_hosts"] == 28
+    assert len(report["hosts"]) == 25
+    assert report["next_offset"] == 25
+    workbook = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert workbook.sheetnames == ["Сводка по защите", "Хосты"]
+        summary = list(workbook["Сводка по защите"].values)
+        assert any(row[:2] == ("Всего хостов", 28) for row in summary)
+        assert any(row[:3] == ("Статус KSC", "critical", 1) for row in summary)
+        assert any(
+            row[:4] == ("Причина статуса", "antivirus_bases_outdated", 2, 7) for row in summary
+        )
+        details = iter(workbook["Хосты"].values)
+        header = next(details)
+        rows = [dict(zip(header, row, strict=True)) for row in details]
+        assert len(rows) == 28
+        assert rows[-1]["ID хоста"] == "host-27"
+        assert rows[0]["Статус KSC"] == "critical"
+        assert rows[0]["Версия защиты"] == "12.5"
+        assert rows[0]["Качество данных хоста"] == "stale"
+        assert rows[1]["Путь группы"] == "Managed/Servers/SQL"
+        assert rows[2]["Статус EDR"] == "unknown"
+    finally:
+        workbook.close()
 
 
 @pytest.mark.anyio

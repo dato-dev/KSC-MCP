@@ -104,13 +104,17 @@ class Page(BaseModel):
     next_offset: int | None
 
 
+def next_page_offset(offset: int, count: int, total: int) -> int | None:
+    end = offset + count
+    return end if count and end < total else None
+
+
 def take_page(items: list[JsonObject], offset: int, total: int) -> Page:
-    next_offset = offset + len(items)
     return Page(
         items=items,
         total=total,
         offset=offset,
-        next_offset=next_offset if items and next_offset < total else None,
+        next_offset=next_page_offset(offset, len(items), total),
     )
 
 
@@ -260,7 +264,9 @@ class Inventory:
             "HostGroup.FindHosts", f"(|{''.join(filters)})", HOST_FIELDS, HOST_ID, offset, limit
         )
 
-    async def group_hosts(self, group_id: int, include_subgroups: bool) -> list[JsonObject]:
+    async def group_hosts(
+        self, group_id: int, include_subgroups: bool, *, extra_fields: tuple[str, ...] = ()
+    ) -> list[JsonObject]:
         filter_text = f"({HOST_GROUP_ID}={group_id})"
         if include_subgroups:
             filter_text = f"(|{filter_text}(KLHST_WKS_GROUPID_GP={group_id}))"
@@ -271,6 +277,7 @@ class Inventory:
             "KLHST_WKS_DN",
             "KLHST_WKS_FQDN",
             "KLHST_WKS_LAST_NAGENT_CONNECTED",
+            *extra_fields,
         )
         rows = []
         async with self.search("HostGroup.FindHosts", filter_text, fields, HOST_ID) as (

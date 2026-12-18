@@ -5,7 +5,7 @@ from typing import Literal
 from anyio import create_task_group
 from pydantic import BaseModel
 
-from .inventory import GROUP_PATH, HostIdentity, Inventory, filter_software
+from .inventory import GROUP_PATH, HostIdentity, Inventory, filter_software, next_page_offset
 from .wire import JsonObject, KscError
 
 Product = Literal["multifactor", "rt_edr"]
@@ -54,14 +54,9 @@ class GroupSoftwareReport(BaseModel):
         return self.model_copy(
             update={
                 "hosts": page,
-                "next_offset": next_host_offset(0, len(page), self.total_hosts),
+                "next_offset": next_page_offset(0, len(page), self.total_hosts),
             }
         )
-
-
-def next_host_offset(offset: int, count: int, total: int) -> int | None:
-    end = offset + count
-    return end if count and end < total else None
 
 
 async def read_host_software(
@@ -155,5 +150,5 @@ async def group_software_report(
         ],
         hosts=details,
         offset=offset,
-        next_offset=next_host_offset(offset, len(details), len(hosts)),
+        next_offset=next_page_offset(offset, len(details), len(hosts)),
     )
