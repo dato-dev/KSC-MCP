@@ -66,6 +66,13 @@ from .software_report import (
 )
 from .software_workbook import build_software_workbook
 from .time_period import UtcPeriod
+from .vulnerability_report import PAGE_SIZE as VULNERABILITY_PAGE_SIZE
+from .vulnerability_report import (
+    GroupVulnerabilities,
+    VulnerabilityFilters,
+    group_vulnerabilities,
+)
+from .vulnerability_workbook import build_vulnerability_workbook
 from .wire import JsonObject, KscClient, KscError
 
 EntityId = Annotated[str, Field(min_length=1, max_length=256, strict=True)]
@@ -81,6 +88,12 @@ class SoftwareReportExport(BaseModel):
     download_url: str
     expires_in_seconds: int
     report: GroupSoftwareReport
+
+
+class VulnerabilityReportExport(BaseModel):
+    download_url: str
+    expires_in_seconds: int
+    report: GroupVulnerabilities
 
 
 class ProtectionReportExport(BaseModel):
@@ -281,6 +294,59 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         """List KSC vulnerability findings on the host. Defaults to current findings."""
         async with inventory("list_host_vulnerabilities") as ksc:
             return await ksc.vulnerabilities(host_id, include_history, offset, limit)
+
+    @mcp.tool(annotations=read_only)
+    async def report_group_vulnerabilities(
+        group_id: GroupId,
+        include_subgroups: bool = True,
+        filters: VulnerabilityFilters | None = None,
+        offset: Offset = 0,
+        limit: Limit = VULNERABILITY_PAGE_SIZE,
+    ) -> GroupVulnerabilities:
+        """Count distinct CVEs, findings and affected hosts across a KSC group and subgroups.
+
+        Defaults to current findings. Use filters.state historical or all for disappeared
+        findings. Filter by exact CVE or Kaspersky severity (1 warning, 2 high, 4 critical).
+        Only items are paginated. by_cve and error_host_ids preview up to 25 entries each.
+        Check coverage before interpreting zero counts. Assignment does not imply installation.
+        """
+        async with inventory("report_group_vulnerabilities") as ksc:
+            report = await group_vulnerabilities(
+                ksc, group_id, include_subgroups, filters or VulnerabilityFilters()
+            )
+            return report.page(offset, limit)
+
+    @mcp.tool(annotations=create_export)
+    async def export_group_vulnerabilities(
+        group_id: GroupId,
+        ctx: Context,
+        include_subgroups: bool = True,
+        filters: VulnerabilityFilters | None = None,
+    ) -> VulnerabilityReportExport:
+        """Export the full filtered group vulnerability report with per-CVE totals to Excel.
+
+        Uses the same filters as report_group_vulnerabilities. The summary and preview
+        come from the same scan as the workbook. The download link expires in ten minutes.
+        """
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_group_vulnerabilities"), export_slots:
+            async with client.session() as session:
+                report = await group_vulnerabilities(
+                    Inventory(session),
+                    group_id,
+                    include_subgroups,
+                    filters or VulnerabilityFilters(),
+                )
+            return VulnerabilityReportExport(
+                download_url=await download_url(
+                    base_url,
+                    f"ksc-vulnerabilities-{group_id}.xlsx",
+                    build_vulnerability_workbook,
+                    report,
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+                report=report.page(0, VULNERABILITY_PAGE_SIZE),
+            )
 
     @mcp.tool(annotations=read_only)
     async def search_events(query: EventQuery, offset: Offset = 0, limit: Limit = 25) -> EventPage:

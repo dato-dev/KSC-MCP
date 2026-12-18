@@ -210,6 +210,10 @@ def page_records(response: JsonObject, key: str, expected: int) -> list[JsonObje
     return rows
 
 
+class ViewLimitExceeded(KscError):
+    pass
+
+
 class Inventory:
     def __init__(self, session: KscSession) -> None:
         self.session = session
@@ -301,7 +305,7 @@ class Inventory:
             count_value = await self.session.result("SrvView.GetRecordCount", **iterator)
             total = as_count(count_value, name)
             if max_total is not None and total > max_total:
-                raise KscError(
+                raise ViewLimitExceeded(
                     f"KSC returned {total} source rows, exceeding the {max_total} row limit. "
                     "Narrow the period or scope."
                 )

@@ -117,13 +117,14 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 26
+        assert len(tools) == 28
         assert {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]} == {
             "export_detections",
             "export_events",
             "export_incidents",
             "export_group_software_versions",
             "export_group_protection",
+            "export_group_vulnerabilities",
         }
         search = next(tool for tool in tools if tool["name"] == "search_hosts")
         assert search["inputSchema"]["properties"]["limit"]["maximum"] == 100
@@ -2917,3 +2918,339 @@ async def test_service_binary_search_scopes_file_evidence_to_host(
     assert page["coverage"] == "unknown"
     assert page["scope"]["server_url"].startswith("https://ksc.example.org")
     assert released == ["files"]
+
+
+def vulnerability_backend(
+    rows: list[dict[str, Any]],
+    calls: list[dict[str, Any]],
+    *,
+    direct: bool = False,
+    fail: bool = False,
+) -> Callable[[httpx.Request], httpx.Response]:
+    hosts = [
+        {"KLHST_WKS_HOSTNAME": "a", "KLHST_WKS_GROUPID": 7, "grp_full_name": "Lab"},
+        {"KLHST_WKS_HOSTNAME": "b", "KLHST_WKS_GROUPID": 8, "grp_full_name": "Lab/Linux"},
+        {"KLHST_WKS_HOSTNAME": "c", "KLHST_WKS_GROUPID": 8, "grp_full_name": "Lab/Linux"},
+    ]
+    if direct:
+        hosts = hosts[:1]
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        data = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "session"}
+            case "HostGroup.GetGroupInfoEx":
+                assert data["nGroupId"] == 7
+                body = {"PxgRetVal": {"grp_full_name": "Lab"}}
+            case "HostGroup.FindHosts":
+                assert data["wstrFilter"] == (
+                    "(KLHST_WKS_GROUPID=7)"
+                    if direct
+                    else "(|(KLHST_WKS_GROUPID=7)(KLHST_WKS_GROUPID_GP=7))"
+                )
+                body = {"strAccessor": "hosts", "PxgRetVal": len(hosts)}
+            case "ChunkAccessor.GetItemsChunk":
+                body = {"pChunk": {"KLCSP_ITERATOR_ARRAY": hosts}}
+            case "SrvView.ResetIterator":
+                assert data["wstrViewName"] == "v_vapm_vulnerability"
+                assert all(
+                    f'(KLHST_WKS_HOSTNAME="{h["KLHST_WKS_HOSTNAME"]}")' in data["wstrFilter"]
+                    for h in hosts
+                )
+                calls.append(data)
+                body = {"wstrIteratorId": "findings"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": len(rows)}
+            case "SrvView.GetRecordRange":
+                if fail:
+                    return httpx.Response(403)
+                body = {
+                    "pRecords": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {
+                                "type": "params",
+                                "value": {
+                                    k: v
+                                    for k, v in row.items()
+                                    if k in calls[-1]["vecFieldsToReturn"]
+                                },
+                            }
+                            for row in rows[data["nStart"] : data["nEnd"] + 1]
+                        ]
+                    }
+                }
+            case "SrvView.ReleaseIterator":
+                calls[-1]["released"] = True
+                body = {}
+            case "ChunkAccessor.Release" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(method)
+        return httpx.Response(200, json=body)
+
+    return backend
+
+
+@pytest.fixture
+def vulnerability_rows() -> list[dict[str, Any]]:
+    base = {
+        "KLHST_WKS_HOSTNAME": "a",
+        "nVulnInstId": 11,
+        "strVulnInstId": "uid11",
+        "strCVE": "CVE-2025-1234",
+        "SeverityRating": 4,
+        "DetectionTime": {"type": "datetime", "value": "2026-10-10T00:00:00Z"},
+        "LocalizeProductName": "=Component",
+        "ProductVersion": "001.04",
+        "bFixAssigned": True,
+        "nAssignedTaskId": 72,
+        "nPatchDbId": 3,
+    }
+    return [
+        base,
+        base,
+        {**base, "nPatchDbId": 4},
+        {
+            **base,
+            "KLHST_WKS_HOSTNAME": "b",
+            "nVulnInstId": 12,
+            "strVulnInstId": "uid12",
+            "bFixAssigned": False,
+            "nAssignedTaskId": None,
+            "SeverityRating": 2,
+        },
+    ]
+
+
+@pytest.mark.anyio
+async def test_group_vulnerabilities_deduplicate_patch_rows_and_page_findings(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    calls = []
+    async with mcp_client(vulnerability_backend(vulnerability_rows, calls)) as client:
+        pages = []
+        for offset in (0, 1):
+            result = await rpc(
+                client,
+                "tools/call",
+                {
+                    "name": "report_group_vulnerabilities",
+                    "arguments": {"group_id": 7, "limit": 1, "offset": offset},
+                },
+            )
+            pages.append(result["structuredContent"])
+    first, second = pages
+    assert first["summary"] == second["summary"]
+    assert first["total"] == 2 and first["next_offset"] == 1 and second["next_offset"] is None
+    summary = first["summary"]
+    assert (summary["unique_cves"], summary["unique_findings"], summary["affected_hosts"]) == (
+        1,
+        2,
+        2,
+    )
+    assert summary["fix_assignment"] == {"assigned": 1, "unassigned": 1, "unknown": 0}
+    assert first["by_cve"] == [{"cve": "CVE-2025-1234", "findings": 2, "affected_hosts": 2}]
+    assert first["coverage"]["total_hosts"] == 3
+    assert first["coverage"]["hosts_without_rows"] == 1
+    item = first["items"][0]
+    assert item["host_id"] == "a" and item["instance_id"] == 11
+    assert item["component"] == "=Component" and item["version"] == "001.04"
+    assert item["severity"] == "critical" and item["detected_at"] == "2026-10-10T00:00:00Z"
+    assert item["patch_ids"] == [3, 4] and item["assigned_task_ids"] == [72]
+    assert second["items"][0]["group_path"] == "Lab/Linux"
+    assert all("(!(tmDisappear))" in call["wstrFilter"] and call["released"] for call in calls)
+
+
+@pytest.mark.anyio
+async def test_group_vulnerabilities_filter_history_by_exact_cve_and_ksc_severity(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    base = {
+        **vulnerability_rows[0],
+        "tmDisappear": {"type": "datetime", "value": "2026-12-01T10:00:00Z"},
+    }
+    rows = [
+        base,
+        {**base, "strCVE": "CVE-2025-7890", "nPatchDbId": 4},
+        {**base, "nVulnInstId": 12, "strVulnInstId": "uid12", "strCVE": "CVE-2025-12345"},
+        {**base, "nVulnInstId": 13, "strVulnInstId": "uid13", "SeverityRating": 1},
+    ]
+    calls = []
+    args = {
+        "group_id": 7,
+        "include_subgroups": False,
+        "filters": {"state": "historical", "cve": "cve-2025-1234", "severity": 4},
+    }
+    async with mcp_client(vulnerability_backend(rows, calls, direct=True)) as client:
+        result = await rpc(
+            client, "tools/call", {"name": "report_group_vulnerabilities", "arguments": args}
+        )
+        for invalid in ({"severity": 3}, {"cve": "*"}, {"state": "patched"}):
+            error = await rpc(
+                client,
+                "tools/call",
+                {"name": "report_group_vulnerabilities", "arguments": {**args, "filters": invalid}},
+            )
+            assert error["isError"]
+    report = result["structuredContent"]
+    assert report["total"] == 1 and report["summary"]["historical"] == 1
+    assert report["summary"]["current"] == 0 and report["summary"]["unique_cves"] == 2
+    assert report["items"][0]["cves"] == ["CVE-2025-1234", "CVE-2025-7890"]
+    assert report["items"][0]["disappeared_at"] == "2026-12-01T10:00:00Z"
+    assert report["items"][0]["patch_ids"] == [3, 4]
+    assert len(calls) == 1 and "(tmDisappear)" in calls[0]["wstrFilter"]
+    assert "(!(tmDisappear))" not in calls[0]["wstrFilter"]
+
+
+@pytest.mark.anyio
+async def test_group_vulnerabilities_keep_missing_fields_separate_from_failures(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    base = vulnerability_rows[0]
+    rows = [
+        base,
+        {**base, "nVulnInstId": None, "bFixAssigned": False, "nPatchDbId": 4},
+        {
+            "KLHST_WKS_HOSTNAME": "b",
+            "strVulnInstId": "only-uid",
+            "tmDisappear": "2026-12-01T10:00:00Z",
+        },
+        {"KLHST_WKS_HOSTNAME": "c", "SeverityRating": 1, "strCVE": "CVE-2025-6789"},
+        {"nVulnInstId": 13},
+        {"KLHST_WKS_HOSTNAME": "foreign", "nVulnInstId": 16},
+    ]
+    calls = []
+    request = {
+        "name": "report_group_vulnerabilities",
+        "arguments": {"group_id": 7, "filters": {"state": "all"}},
+    }
+    async with mcp_client(vulnerability_backend(rows, calls)) as client:
+        result = await rpc(client, "tools/call", request)
+    report = result["structuredContent"]
+    assert report["total"] == 2
+    assert report["summary"]["current"] == report["summary"]["historical"] == 1
+    assert report["summary"]["without_cve"] == 1
+    assert report["summary"]["fix_assignment"]["unknown"] == 2
+    assert report["coverage"]["unidentified_rows"] == 1
+    assert report["coverage"]["unmatched_host_rows"] == 2
+    assert report["coverage"]["error_hosts"] == 0
+    assert report["coverage"]["partial"]
+    assert report["items"][0]["conflicting_fields"] == ["bFixAssigned"]
+    assert report["items"][0]["patch_ids"] == [3, 4]
+    assert report["items"][1]["severity"] == "unknown"
+    assert "strCVE" in report["items"][1]["missing_fields"]
+    assert "foreign" not in str(report)
+    assert "tmDisappear" not in calls[0]["wstrFilter"]
+    async with mcp_client(vulnerability_backend(rows, calls, fail=True)) as client:
+        result = await rpc(client, "tools/call", request)
+    report = result["structuredContent"]
+    assert report["coverage"]["partial"] and report["coverage"]["error_hosts"] == 3
+    assert report["coverage"]["hosts_without_rows"] == 0
+    assert report["coverage"]["error_host_ids"] == ["a", "b", "c"]
+    assert all(call["released"] for call in calls)
+
+
+@pytest.mark.anyio
+async def test_export_group_vulnerabilities_uses_one_scan_for_preview_and_full_workbook(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    rows = [
+        {
+            **vulnerability_rows[0],
+            "nVulnInstId": i,
+            "strVulnInstId": f"uid{i}",
+            "strCVE": f"CVE-2025-{1000 + i}",
+        }
+        for i in range(1, 28)
+    ]
+    rows.extend([{**rows[0], "nPatchDbId": 5}, vulnerability_rows[-1]])
+    calls = []
+    async with mcp_client(vulnerability_backend(rows, calls)) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "export_group_vulnerabilities",
+                "arguments": {"group_id": 7, "filters": {"severity": 4}},
+            },
+        )
+        export = result["structuredContent"]
+        response = await client.get(export["download_url"])
+    report = export["report"]
+    assert report["summary"]["unique_cves"] == report["total"] == 27
+    assert len(report["items"]) == 25 and report["next_offset"] == 25
+    assert len(calls) == 1 and calls[0]["released"]
+    assert response.status_code == 200
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        summary = dict(book["Сводка"].values)
+        assert summary["Уникальных находок"] == summary["Уникальных CVE"] == 27
+        assert summary["Затронуто хостов"] == 1
+        assert summary["Назначено исправление"] == 27
+        assert len(list(book["CVE"].values)) == 28
+        header, *records = book["Находки"].iter_rows()
+        columns = [cell.value for cell in header]
+        assert len(records) == 27
+        assert records[0][columns.index("ID исправлений")].value == "3, 5"
+        component = records[0][columns.index("Компонент")]
+        assert component.value == "=Component" and component.data_type == "s"
+        assert records[0][columns.index("Версия")].value == "001.04"
+    finally:
+        book.close()
+
+
+@pytest.mark.anyio
+async def test_group_vulnerabilities_missing_filter_fields_are_not_negative_results(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    base = vulnerability_rows[0]
+    rows = [
+        base,
+        {"KLHST_WKS_HOSTNAME": "b", "nVulnInstId": 14},
+        {**base, "nVulnInstId": 15, "strVulnInstId": "uid15", "SeverityRating": 1},
+    ]
+    async with mcp_client(vulnerability_backend(rows, [])) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_vulnerabilities",
+                "arguments": {"group_id": 7, "filters": {"severity": 4, "cve": "CVE-2025-1234"}},
+            },
+        )
+        invalid = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_group_vulnerabilities",
+                "arguments": {"group_id": 7, "filters": {"severity": True}},
+            },
+        )
+    report = result["structuredContent"]
+    assert report["total"] == 1
+    assert report["coverage"]["unassessable_findings"] == 1
+    assert report["coverage"]["partial"]
+    assert invalid["isError"]
+
+
+@pytest.mark.anyio
+async def test_group_vulnerabilities_does_not_publish_truncated_totals() -> None:
+    calls = []
+    normal = vulnerability_backend([], calls)
+
+    def oversized(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("GetRecordCount"):
+            return httpx.Response(200, json={"PxgRetVal": 50001})
+        assert not request.url.path.endswith("GetRecordRange")
+        return normal(request)
+
+    async with mcp_client(oversized) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {"name": "report_group_vulnerabilities", "arguments": {"group_id": 7}},
+        )
+    assert result["isError"] and "50000" in result["content"][0]["text"]
+    assert calls[0]["released"]
