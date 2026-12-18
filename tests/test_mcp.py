@@ -1975,7 +1975,7 @@ async def test_incident_card_distinguishes_notification_identity_from_event_cont
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("scenario", ["not_found", "no_host", "host_unavailable"])
+@pytest.mark.parametrize("scenario", ["not_found", "no_host", "host_unavailable", "binary_context"])
 async def test_incident_card_preserves_records_with_missing_context(scenario: str) -> None:
     row = {
         "KLINCDT_ID": 77,
@@ -1985,6 +1985,8 @@ async def test_incident_card_preserves_records_with_missing_context(scenario: st
     }
     if scenario == "host_unavailable":
         row["KLHST_WKS_HOSTNAME"] = "removed-host"
+    elif scenario == "binary_context":
+        row["GNRL_EXTRA_PARAMS"] = {"type": "binary", "value": "aGVsbG8="}
     methods = []
 
     def backend(request: httpx.Request) -> httpx.Response:
@@ -2046,11 +2048,15 @@ async def test_incident_card_preserves_records_with_missing_context(scenario: st
     assert card["managed_products"] is None
     assert card["source_product"] is None
     assert {"host", "managed_products", "source_product"} <= set(card["unavailable_sections"])
-    if scenario == "no_host":
+    if scenario in ("no_host", "binary_context"):
         assert card["event_context"]["timeline_query"] is None
         assert card["event_context"]["timeline_unavailable_reason"] == "host_id_unavailable"
         assert "event_context" in card["unavailable_sections"]
         assert "HostGroup.GetHostInfo" not in methods
+        if scenario == "binary_context":
+            assert card["application_context"] is None
+            assert "application_context" in card["unavailable_sections"]
+            assert "aGVsbG8=" not in json.dumps(card)
     else:
         timeline = card["event_context"]["timeline_query"]
         assert timeline["host_id"] == "removed-host"

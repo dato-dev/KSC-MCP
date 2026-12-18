@@ -297,7 +297,7 @@ def restricted_application_parameter(name: str, value: Any) -> bool:
 
 
 def read_application_context(extra: Any) -> tuple[JsonObject | None, list[str], int]:
-    if not isinstance(extra, dict):
+    if not isinstance(extra, dict) or (extra.get("type") == "binary" and "value" in extra):
         return None, [], 0
     context: JsonObject = {}
     omitted = []
