@@ -126,7 +126,7 @@ def write_detections(sheet: Worksheet, report: DetectionReport, header: Format) 
                 item.outcome,
                 item.source_quality,
                 item.source_rows,
-                len(item.processing_results),
+                sum(result.is_linked for result in item.processing_results),
                 ", ".join(item.missing_fields),
                 ", ".join(item.conflicting_fields),
             ),

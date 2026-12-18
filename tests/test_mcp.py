@@ -2277,6 +2277,44 @@ async def test_incident_queue_empty_and_cursor_error(tool_name: str, cursor_erro
             assert selection["items"] == []
 
 
+def detection_backend(
+    rows: list[dict[str, Any]],
+    methods: list[str],
+    check_request: Callable[[dict[str, Any]], None] | None = None,
+) -> Callable[[httpx.Request], httpx.Response]:
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "detection-session"}
+            case "SrvView.ResetIterator":
+                assert payload["wstrViewName"] == "RptViractSrvViewName"
+                if check_request:
+                    check_request(payload)
+                body = {"wstrIteratorId": "detections"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": len(rows)}
+            case "SrvView.GetRecordRange":
+                assert payload["wstrIteratorId"] == "detections"
+                body = {
+                    "pRecords": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {"type": "params", "value": row}
+                            for row in rows[payload["nStart"] : payload["nEnd"] + 1]
+                        ]
+                    }
+                }
+            case "SrvView.ReleaseIterator" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    return backend
+
+
 @pytest.mark.anyio
 async def test_detection_report_correlates_events_and_deduplicates_source_rows() -> None:
     query = {
@@ -2336,49 +2374,24 @@ async def test_detection_report_correlates_events_and_deduplicates_source_rows()
     ]
     methods = []
 
-    def backend(request: httpx.Request) -> httpx.Response:
-        method = request.url.path.rsplit("/", 1)[-1]
-        methods.append(method)
-        payload = json.loads(request.content)
-        match method:
-            case "Session.StartSession":
-                body = {"PxgRetVal": "detection-session"}
-            case "SrvView.ResetIterator":
-                assert payload["wstrViewName"] == "RptViractSrvViewName"
-                assert payload["wstrFilter"] == (
-                    '(&(|(tmVirusFoundTime=T"2026-12-17 00:00:00")'
-                    '(tmVirusFoundTime>T"2026-12-17 00:00:00"))'
-                    '(tmVirusFoundTime<T"2026-12-18 00:00:00")'
-                    '(sHostId="host-a")(nGroupId=7))'
-                )
-                assert payload["pParams"]["EDetectionTypeLoc"]["type"] == "params"
-                assert set(payload["pParams"]["EViractResultLoc"]["value"]) == set("012345")
-                assert set(payload["pParams"]) == {
-                    "EDetectionTypeLoc",
-                    "EDetectionEngineLoc",
-                    "EDetectionMethodLoc",
-                    "EViractResultLoc",
-                }
-                assert "sAccount" not in payload["vecFieldsToReturn"]
-                body = {"wstrIteratorId": "detections"}
-            case "SrvView.GetRecordCount":
-                body = {"PxgRetVal": len(rows)}
-            case "SrvView.GetRecordRange":
-                assert payload["wstrIteratorId"] == "detections"
-                body = {
-                    "pRecords": {
-                        "KLCSP_ITERATOR_ARRAY": [
-                            {"type": "params", "value": row}
-                            for row in rows[payload["nStart"] : payload["nEnd"] + 1]
-                        ]
-                    }
-                }
-            case "SrvView.ReleaseIterator" | "Session.EndSession":
-                body = {}
-            case _:
-                pytest.fail(f"Unexpected KSC method {method}")
-        return httpx.Response(200, json=body)
+    def check_request(payload: dict[str, Any]) -> None:
+        assert payload["wstrFilter"] == (
+            '(&(|(tmVirusFoundTime=T"2026-12-17 00:00:00")'
+            '(tmVirusFoundTime>T"2026-12-17 00:00:00"))'
+            '(tmVirusFoundTime<T"2026-12-18 00:00:00")'
+            '(sHostId="host-a")(nGroupId=7))'
+        )
+        assert payload["pParams"]["EDetectionTypeLoc"]["type"] == "params"
+        assert set(payload["pParams"]["EViractResultLoc"]["value"]) == set("012345")
+        assert set(payload["pParams"]) == {
+            "EDetectionTypeLoc",
+            "EDetectionEngineLoc",
+            "EDetectionMethodLoc",
+            "EViractResultLoc",
+        }
+        assert "sAccount" not in payload["vecFieldsToReturn"]
 
+    backend = detection_backend(rows, methods, check_request)
     async with mcp_client(backend) as client:
         response = await rpc(
             client,
@@ -2404,6 +2417,15 @@ async def test_detection_report_correlates_events_and_deduplicates_source_rows()
             },
         )
         filtered = response["structuredContent"]
+        response = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_detections",
+                "arguments": {"query": {**query, "outcomes": ["blocked"]}},
+            },
+        )
+        blocked = response["structuredContent"]
 
     assert first["source_total_rows"] == 9
     assert first["unfiltered_records"] == 6
@@ -2438,7 +2460,9 @@ async def test_detection_report_correlates_events_and_deduplicates_source_rows()
     assert second["items"][3]["detection_event_id"] is None
     assert filtered["total"] == 3
     assert sum(filtered["summary"]["outcomes"].values()) == 3
-    assert methods.count("SrvView.ReleaseIterator") == 3
+    assert blocked["items"] == [second["items"][1]]
+    assert blocked["summary"]["outcomes"]["multiple_results"] == 1
+    assert methods.count("SrvView.ReleaseIterator") == 4
 
 
 @pytest.mark.anyio
@@ -2476,33 +2500,7 @@ async def test_detection_export_matches_summary_and_preserves_distinct_result_ev
     ]
     methods = []
 
-    def backend(request: httpx.Request) -> httpx.Response:
-        method = request.url.path.rsplit("/", 1)[-1]
-        methods.append(method)
-        payload = json.loads(request.content)
-        match method:
-            case "Session.StartSession":
-                body = {"PxgRetVal": "detection-session"}
-            case "SrvView.ResetIterator":
-                assert payload["wstrViewName"] == "RptViractSrvViewName"
-                body = {"wstrIteratorId": "detection-export"}
-            case "SrvView.GetRecordCount":
-                body = {"PxgRetVal": len(rows)}
-            case "SrvView.GetRecordRange":
-                body = {
-                    "pRecords": {
-                        "KLCSP_ITERATOR_ARRAY": [
-                            {"type": "params", "value": row}
-                            for row in rows[payload["nStart"] : payload["nEnd"] + 1]
-                        ]
-                    }
-                }
-            case "SrvView.ReleaseIterator" | "Session.EndSession":
-                body = {}
-            case _:
-                pytest.fail(f"Unexpected KSC method {method}")
-        return httpx.Response(200, json=body)
-
+    backend = detection_backend(rows, methods)
     async with mcp_client(backend, base_url="https://mcp.example.org") as client:
         result = await rpc(
             client,
@@ -2544,6 +2542,7 @@ async def test_detection_export_matches_summary_and_preserves_distinct_result_ev
         header = next(sheet.values)
         records = list(sheet.iter_rows(min_row=2))
         assert len(records) == 2
+        assert [row[header.index("Результатов обработки")].value for row in records] == [1, 0]
         id_cell = records[0][header.index("ID события обнаружения")]
         assert id_cell.value == "9007199254740993"
         assert id_cell.data_type == "s"
@@ -2643,29 +2642,13 @@ async def test_detection_report_keeps_ambiguous_scopes_and_conflicting_results_s
         row(9, 0, nVServer=0),
         {**base, "nEventVirus": {"type": "long", "value": 9}, "nVServer": 0},
         row(10, 13, nVServer=0, sResultEvent="GNRL_EV_OBJECT_PASSED", nEViractResult=4),
+        row(11, 0, nVServer=0),
+        row(11, 14, sHostId="host-b", nEViractResult=1),
+        row(12, 0, nVServer=0),
+        row(12, 15, nVServer=0, sProductName="Other", nEViractResult=1),
     ]
 
-    def backend(request: httpx.Request) -> httpx.Response:
-        method = request.url.path.rsplit("/", 1)[-1]
-        match method:
-            case "Session.StartSession":
-                body = {"PxgRetVal": "detection-session"}
-            case "SrvView.ResetIterator":
-                body = {"wstrIteratorId": "detections"}
-            case "SrvView.GetRecordCount":
-                body = {"PxgRetVal": len(rows)}
-            case "SrvView.GetRecordRange":
-                body = {
-                    "pRecords": {
-                        "KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row} for row in rows]
-                    }
-                }
-            case "SrvView.ReleaseIterator" | "Session.EndSession":
-                body = {}
-            case _:
-                pytest.fail(f"Unexpected KSC method {method}")
-        return httpx.Response(200, json=body)
-
+    backend = detection_backend(rows, [])
     async with mcp_client(backend) as client:
         result = await rpc(
             client,
@@ -2681,11 +2664,11 @@ async def test_detection_report_keeps_ambiguous_scopes_and_conflicting_results_s
             },
         )
     report = result["structuredContent"]
-    assert report["summary"]["identified_detections"] == 5
-    assert report["summary"]["unidentified_rows"] == 1
+    assert report["summary"]["identified_detections"] == 6
+    assert report["summary"]["unidentified_rows"] == 4
     assert report["summary"]["affected_hosts"] == 2
-    assert report["summary"]["records_without_host_scope"] == 1
-    assert report["total"] == 6
+    assert report["summary"]["records_without_host_scope"] == 2
+    assert report["total"] == 10
     assert report["items"][0]["outcome"] == "quarantined"
     assert report["items"][1]["outcome"] == "not_cured"
     ambiguous = report["items"][2]
@@ -2700,6 +2683,14 @@ async def test_detection_report_keeps_ambiguous_scopes_and_conflicting_results_s
     assert report["items"][4]["source_quality"] == "incomplete"
     assert len(report["items"][4]["processing_results"]) == 3
     assert report["items"][5]["outcome"] == "passed"
+    assert report["items"][6]["outcome"] == "unresolved"
+    assert report["items"][7]["identity_status"] == "ambiguous_virtual_server"
+    assert report["items"][7]["host_id"] == "host-b"
+    for item in report["items"][8:]:
+        assert item["identity_status"] == "conflicting_context"
+        assert item["outcome"] == "source_unavailable"
+        assert item["source_quality"] == "conflicting"
+        assert item["conflicting_fields"] == ["sProductName"]
 
 
 @pytest.mark.anyio
@@ -2817,6 +2808,9 @@ async def test_host_registry_coverage(container: dict[str, Any], expected: str) 
     page = result["structuredContent"]
     assert page["total"] == int(expected == "found")
     assert page["inventory_status"] == expected
+    assert page["source"] == "InventoryApi.GetHostInvProducts"
+    assert page["host_id"] == "host1"
+    assert page["scope"]["server_url"].startswith("https://ksc.example.org")
     assert page["inventory_count"] == int(expected != "no_data")
     if expected == "found":
         assert page["items"][0]["DisplayVersion"] == "3.4"
@@ -2826,9 +2820,9 @@ async def test_host_registry_coverage(container: dict[str, Any], expected: str) 
 @pytest.mark.parametrize(
     ("query", "names"),
     [
-        ("RT EDR", ["avd", "avd-1.3.0-redos.x86_64"]),
-        ("avd.service", ["avd", "avd-1.3.0-redos.x86_64"]),
-        ("avd", ["avd", "avd-1.3.0-redos.x86_64"]),
+        ("RT EDR", ["avd", "avd-1.3.0-redos.x86_64", "Endpoint Agent"]),
+        ("avd.service", ["avd", "avd-1.3.0-redos.x86_64", "Endpoint Agent"]),
+        ("avd", ["avd", "avd-1.3.0-redos.x86_64", "Endpoint Agent"]),
         ("Example Ltd", ["Some Agent"]),
         ("package-tools", ["Some Agent"]),
     ],
@@ -2839,6 +2833,7 @@ async def test_registry_linux_package_and_windows_publisher(query: str, names: l
             {"DisplayName": name, "DisplayVersion": "1.3.0"}
             for name in ("avd", "avd-1.3.0-redos.x86_64", "AVD Manager", "javdoc", "avdaemon")
         ]
+        apps.append({"DisplayName": "Endpoint Agent", "ProductID": "avd"})
         apps.append(
             {"DisplayName": "Some Agent", "Publisher": "Example Ltd", "ProductID": "package-tools"}
         )
@@ -2917,4 +2912,8 @@ async def test_service_binary_search_scopes_file_evidence_to_host(
         }
     ]
     assert page["service_state"] == "unavailable"
+    assert page["source"] == "ACHostExeFilesSrvViewName"
+    assert page["host_id"] == "id-1"
+    assert page["coverage"] == "unknown"
+    assert page["scope"]["server_url"].startswith("https://ksc.example.org")
     assert released == ["files"]

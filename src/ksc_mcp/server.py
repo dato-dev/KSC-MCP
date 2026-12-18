@@ -301,7 +301,8 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
 
         Optionally filter by host, direct group and outcome categories. KSC detection and
         processing event IDs maintain the linkage. Distinguish unresolved results, missing
-        source fields and multiple outcomes. The summary describes all matching detail rows.
+        source fields and multiple outcomes. Matching any linked action retains the entire
+        detection, counted once under its overall outcome in the summary.
         """
         async with inventory("report_detections") as ksc:
             return await detection_report(ksc, query, offset, limit)

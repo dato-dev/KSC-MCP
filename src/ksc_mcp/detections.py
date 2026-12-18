@@ -1,5 +1,5 @@
 from collections import Counter
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
@@ -91,23 +91,11 @@ DETECTION_LOCALIZATIONS = {
     "EViractResultLoc": REPORT_RESULTS,
 }
 
-DETECTION_OUTCOMES: tuple[DetectionOutcome, ...] = (
-    "cured",
-    "deleted",
-    "not_cured",
-    "reported",
-    "blocked",
-    "quarantined",
-    "passed",
-    "password_protected_archive",
-    "unresolved",
-    "unknown_result",
-    "source_unavailable",
-    "conflicting_result",
-    "multiple_results",
-)
+DETECTION_OUTCOMES: tuple[DetectionOutcome, ...] = get_args(DetectionOutcome)
 DetectionQuality = Literal["complete", "incomplete", "conflicting"]
-DetectionIdentity = Literal["identified", "missing_event_id", "ambiguous_virtual_server"]
+DetectionIdentity = Literal[
+    "identified", "missing_event_id", "ambiguous_virtual_server", "conflicting_context"
+]
 DETECTION_FIELDS = (
     "nEventVirus",
     "tmVirusFoundTime",
@@ -165,6 +153,10 @@ class ProcessingResult(BaseModel):
     source_rows: int
     conflicting_fields: list[str]
 
+    @property
+    def is_linked(self) -> bool:
+        return self.result_event_id not in (None, "0")
+
 
 class DetectionDetail(BaseModel):
     detection_event_id: str | None
@@ -191,6 +183,13 @@ class DetectionDetail(BaseModel):
     source_quality: DetectionQuality
     missing_fields: list[str]
     conflicting_fields: list[str]
+
+    def matches_outcomes(self, outcomes: list[DetectionOutcome] | None) -> bool:
+        if outcomes is None or self.outcome in outcomes:
+            return True
+        return self.outcome == "multiple_results" and any(
+            result.is_linked and result.outcome in outcomes for result in self.processing_results
+        )
 
 
 class DetectionSummary(BaseModel):
@@ -295,7 +294,12 @@ def processing_result(rows: list[JsonObject]) -> ProcessingResult:
     )
 
 
-def detection_detail(rows: list[JsonObject], *, ambiguous_scope: bool = False) -> DetectionDetail:
+def detection_detail(
+    rows: list[JsonObject],
+    *,
+    ambiguous_scope: bool = False,
+    context_conflicts: list[str] | None = None,
+) -> DetectionDetail:
     data, conflicts = merge_fields(rows, DETECTION_FIELDS)
     detection_id = event_id(data.get("nEventVirus"))
     identity_status: DetectionIdentity = "identified"
@@ -303,14 +307,15 @@ def detection_detail(rows: list[JsonObject], *, ambiguous_scope: bool = False) -
         identity_status = "missing_event_id"
     elif ambiguous_scope:
         identity_status = "ambiguous_virtual_server"
+    elif context_conflicts:
+        identity_status = "conflicting_context"
+        conflicts = context_conflicts
     result_groups: dict[str | None, list[JsonObject]] = {}
     for row in rows:
         result_groups.setdefault(event_id(row.get("nEventResult"), allow_zero=True), []).append(row)
     results = [processing_result(group) for group in result_groups.values()]
     outcomes = {result.outcome for result in results}
-    linked_outcomes = {
-        result.outcome for result in results if result.result_event_id not in (None, "0")
-    }
+    linked_outcomes = {result.outcome for result in results if result.is_linked}
     if identity_status != "identified":
         outcome: DetectionOutcome = "source_unavailable"
     elif len(linked_outcomes) > 1:
@@ -375,12 +380,21 @@ def detection_detail(rows: list[JsonObject], *, ambiguous_scope: bool = False) -
 
 
 def group_detections(rows: list[JsonObject]) -> list[DetectionDetail]:
+    context_fields = ("sHostId", "sProductName")
+    contexts: dict[str, list[JsonObject]] = {}
     known_scopes: dict[str, set[int]] = {}
     for row in rows:
         detection_id = event_id(row.get("nEventVirus"))
         scope = integer(row.get("nVServer"))
-        if detection_id is not None and scope is not None:
-            known_scopes.setdefault(detection_id, set()).add(scope)
+        if detection_id is not None:
+            contexts.setdefault(detection_id, []).append(row)
+            if scope is not None:
+                known_scopes.setdefault(detection_id, set()).add(scope)
+    ambiguous_ids = {
+        event
+        for event, evidence in contexts.items()
+        if len(known_scopes.get(event, ())) > 1 or merge_fields(evidence, context_fields)[1]
+    }
 
     groups: list[tuple[list[JsonObject], bool]] = []
     identified: dict[tuple[int | None, str], list[JsonObject]] = {}
@@ -392,7 +406,7 @@ def group_detections(rows: list[JsonObject]) -> list[DetectionDetail]:
         scope = integer(row.get("nVServer"))
         if scope is None:
             scopes = known_scopes.get(detection_id, set())
-            if len(scopes) > 1:
+            if scopes and detection_id in ambiguous_ids:
                 groups.append(([row], True))
                 continue
             if scopes:
@@ -402,7 +416,15 @@ def group_detections(rows: list[JsonObject]) -> list[DetectionDetail]:
             identified[key] = []
             groups.append((identified[key], False))
         identified[key].append(row)
-    return [detection_detail(group, ambiguous_scope=ambiguous) for group, ambiguous in groups]
+    details = []
+    for group, ambiguous in groups:
+        _, conflicts = merge_fields(group, context_fields)
+        if conflicts:
+            # Never transfer an action to an incompatible host or product.
+            details.extend(detection_detail([row], context_conflicts=conflicts) for row in group)
+        else:
+            details.append(detection_detail(group, ambiguous_scope=ambiguous))
+    return details
 
 
 def summarize(detections: list[DetectionDetail]) -> DetectionSummary:
@@ -424,7 +446,7 @@ def summarize(detections: list[DetectionDetail]) -> DetectionSummary:
             bool(item.host_id) and item.virtual_server_id is None for item in detections
         ),
         outcomes={name: outcomes[name] for name in DETECTION_OUTCOMES},
-        source_quality={name: quality[name] for name in ("complete", "incomplete", "conflicting")},
+        source_quality={name: quality[name] for name in get_args(DetectionQuality)},
     )
 
 
@@ -441,9 +463,7 @@ async def detection_report(
         max_total=MAX_DETECTION_SOURCE_ROWS,
     )
     detections = group_detections(page.items)
-    matched = [
-        item for item in detections if query.outcomes is None or item.outcome in query.outcomes
-    ]
+    matched = [item for item in detections if item.matches_outcomes(query.outcomes)]
     items = matched[offset:] if limit is None else matched[offset : offset + limit]
     return DetectionReport(
         query=query,

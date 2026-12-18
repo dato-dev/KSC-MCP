@@ -154,11 +154,19 @@ class Page(BaseModel):
     next_offset: int | None
 
 
-class ExecutablePage(Page):
+class HostInventoryPage(Page):
+    scope: KscScope
+    host_id: str
+
+
+class ExecutablePage(HostInventoryPage):
+    source: str = "ACHostExeFilesSrvViewName"
+    coverage: Literal["unknown"] = "unknown"
     service_state: Literal["unavailable"] = "unavailable"
 
 
-class SoftwarePage(Page):
+class SoftwarePage(HostInventoryPage):
+    source: str = "InventoryApi.GetHostInvProducts"
     inventory_count: int
     inventory_status: Literal["found", "not_found", "no_data"]
 
@@ -498,6 +506,8 @@ class Inventory:
             limit=limit,
         )
         return ExecutablePage(
+            scope=self.scope,
+            host_id=host_id,
             items=[select(row, EXECUTABLE_FIELDS) for row in page.items],
             total=page.total,
             offset=offset,
@@ -508,10 +518,12 @@ class Inventory:
         self, host_id: str, query: str | None, offset: int, limit: int
     ) -> SoftwarePage:
         inventory = await self.software_inventory(host_id)
-        items = filter_software(inventory, query)
+        items = filter_software(inventory, query, search_publisher=True)
         page = take_page(items[offset : offset + limit], offset, len(items))
         return SoftwarePage(
             **page.model_dump(),
+            scope=self.scope,
+            host_id=host_id,
             inventory_count=len(inventory),
             inventory_status="found" if items else "not_found" if inventory else "no_data",
         )
@@ -597,24 +609,25 @@ def normalize(value: str) -> str:
     return "".join(char for char in value.casefold() if char.isalnum())
 
 
-def filter_software(rows: list[JsonObject], query: str | None) -> list[JsonObject]:
+def filter_software(
+    rows: list[JsonObject], query: str | None, *, search_publisher: bool = False
+) -> list[JsonObject]:
     names = software_search_terms(query)
     if not names:
         return rows
-    if (pattern := SOFTWARE_FAMILIES.get(names)) is not None:
-        return [
-            row
-            for row in rows
-            if isinstance(name := row.get("DisplayName"), str) and pattern.search(name)
-        ]
-    return [
-        row
-        for row in rows
-        if any(
-            isinstance(value := row.get(field), str) and names[0] in normalize(value)
-            for field in ("DisplayName", "Publisher", "ProductID")
-        )
-    ]
+    pattern = SOFTWARE_FAMILIES.get(names)
+    fields = (
+        ("DisplayName", "ProductID", "Publisher")
+        if search_publisher
+        else ("DisplayName", "ProductID")
+    )
+
+    def matches(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        return bool(pattern.search(value)) if pattern else names[0] in normalize(value)
+
+    return [row for row in rows if any(matches(row.get(field)) for field in fields)]
 
 
 def software_search_terms(query: str | None) -> tuple[str, ...]:
