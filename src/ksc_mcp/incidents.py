@@ -177,6 +177,7 @@ class IncidentCard(BaseModel):
     source_product_attribute: str | None
     application_context: JsonObject | None
     application_context_omitted_fields: list[str]
+    application_context_omitted_count: int
     host: HostIdentity | None
     managed_products: list[JsonObject] | None
     event_context: IncidentEventContext
@@ -209,7 +210,10 @@ async def read_incident_rows(
             while len(rows) < count:
                 rows.extend(
                     await inventory.search_chunk(
-                        accessor, offset + len(rows), min(INCIDENT_CHUNK_SIZE, count - len(rows))
+                        accessor,
+                        offset + len(rows),
+                        min(INCIDENT_CHUNK_SIZE, count - len(rows)),
+                        preserve_binary=True,
                     )
                 )
         return take_page(rows, offset, total)
@@ -284,15 +288,17 @@ def restricted_application_parameter(name: str, value: Any) -> bool:
     if any(marker in normalized_name for marker in RESTRICTED_PARAMETER_NAMES):
         return True
     if isinstance(value, dict):
+        if value.get("type") == "binary" and "value" in value:
+            return True
         return any(restricted_application_parameter(key, field) for key, field in value.items())
     if isinstance(value, list):
         return any(restricted_application_parameter("", item) for item in value)
     return False
 
 
-def read_application_context(extra: Any) -> tuple[JsonObject | None, list[str]]:
+def read_application_context(extra: Any) -> tuple[JsonObject | None, list[str], int]:
     if not isinstance(extra, dict):
-        return None, []
+        return None, [], 0
     context: JsonObject = {}
     omitted = []
     remaining = MAX_APPLICATION_CONTEXT_CHARS
@@ -310,7 +316,14 @@ def read_application_context(extra: Any) -> tuple[JsonObject | None, list[str]]:
             continue
         context[key] = value
         remaining -= size
-    return context, omitted
+    names = []
+    remaining = MAX_APPLICATION_CONTEXT_CHARS
+    for key in omitted:
+        size = len(json.dumps(key, ensure_ascii=False)) + 1
+        if size <= remaining:
+            names.append(key)
+            remaining -= size
+    return context, names, len(omitted)
 
 
 async def build_incident_card(
@@ -337,10 +350,12 @@ async def build_incident_card(
         unavailable.append("body")
     body_truncated = body is not None and len(body) > MAX_INCIDENT_BODY_CHARS
 
-    application_context, omitted_fields = read_application_context(row.get("GNRL_EXTRA_PARAMS"))
+    application_context, omitted_fields, omitted_count = read_application_context(
+        row.get("GNRL_EXTRA_PARAMS")
+    )
     if application_context is None:
         unavailable.append("application_context")
-    elif omitted_fields:
+    elif omitted_count:
         unavailable.append("application_context_partial")
     # KSC's generic incident schema has no product field. Preserve provenance only if
     # the application explicitly supplied a product name in its additional parameters.
@@ -388,6 +403,7 @@ async def build_incident_card(
             source_product_attribute="GNRL_EXTRA_PARAMS.product_name" if source_product else None,
             application_context=application_context,
             application_context_omitted_fields=omitted_fields,
+            application_context_omitted_count=omitted_count,
             host=host,
             managed_products=managed_products,
             event_context=event_context,

@@ -1842,7 +1842,10 @@ async def test_incident_card_distinguishes_notification_identity_from_event_cont
                 "details": {"action": "scan"},
                 "access_token": "private token value",
                 "credentials": {"password": "private nested password"},
+                "CUSTOM_DATA": {"type": "binary", "value": "aGVsbG8="},
+                "nested_data": {"payload": {"type": "binary", "value": "aGVsbG8="}},
                 "oversized": "x" * 17000,
+                "k" * 17000: "oversized parameter name",
             },
         },
     }
@@ -1946,13 +1949,18 @@ async def test_incident_card_distinguishes_notification_identity_from_event_cont
         "details": {"action": "scan"},
     }
     assert card["application_context_omitted_fields"] == [
+        "CUSTOM_DATA",
         "access_token",
         "credentials",
+        "nested_data",
         "oversized",
     ]
+    assert card["application_context_omitted_count"] == 6
     assert card["unavailable_sections"] == ["application_context_partial"]
     assert "private token value" not in json.dumps(card)
     assert "private nested password" not in json.dumps(card)
+    assert "aGVsbG8=" not in json.dumps(card)
+    assert "k" * 17000 not in json.dumps(card)
     context = card["event_context"]
     assert context["incident_id"] == 77
     assert context["notification_event_type"] == "KLSRV_EV_INCIDENT_ADDED"

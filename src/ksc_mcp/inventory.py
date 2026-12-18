@@ -199,9 +199,15 @@ class Inventory:
         finally:
             await self.session.cleanup("ChunkAccessor.Release", {"strAccessor": accessor})
 
-    async def search_chunk(self, accessor: str, offset: int, count: int) -> list[JsonObject]:
+    async def search_chunk(
+        self, accessor: str, offset: int, count: int, *, preserve_binary: bool = False
+    ) -> list[JsonObject]:
         response = await self.session.call(
-            "ChunkAccessor.GetItemsChunk", strAccessor=accessor, nStart=offset, nCount=count
+            "ChunkAccessor.GetItemsChunk",
+            strAccessor=accessor,
+            nStart=offset,
+            nCount=count,
+            preserve_binary=preserve_binary,
         )
         received = as_count(response.get("PxgRetVal", count), "ChunkAccessor.GetItemsChunk")
         if not 0 < received <= count:
@@ -228,7 +234,7 @@ class Inventory:
             pParams=params,
             lifetimeSec=FIND_LIFETIME,
         )
-        iterator = {"wstrIteratorId": as_id(response.get("wstrIteratorId"), name)}
+        iterator: JsonObject = {"wstrIteratorId": as_id(response.get("wstrIteratorId"), name)}
         try:
             count_value = await self.session.result("SrvView.GetRecordCount", **iterator)
             total = as_count(count_value, name)

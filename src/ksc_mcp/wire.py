@@ -47,17 +47,19 @@ def connection_error_chain(error: BaseException) -> list[JsonObject]:
     return chain
 
 
-def unwrap(value: Any) -> Any:
+def unwrap(value: Any, *, preserve_binary: bool = False) -> Any:
     if isinstance(value, list):
-        return [unwrap(item) for item in value]
+        return [unwrap(item, preserve_binary=preserve_binary) for item in value]
     if isinstance(value, dict):
         if (
             value.keys() == {"type", "value"}
             and isinstance(value["type"], str)
             and value["type"] in WRAPPED_TYPES
         ):
-            return unwrap(value["value"])
-        return {key: unwrap(item) for key, item in value.items()}
+            if preserve_binary and value["type"] == "binary":
+                return value
+            return unwrap(value["value"], preserve_binary=preserve_binary)
+        return {key: unwrap(item, preserve_binary=preserve_binary) for key, item in value.items()}
     return value
 
 
@@ -95,7 +97,13 @@ class KscClient:
         )
 
     async def request(
-        self, method: str, payload: JsonObject, headers: dict[str, str], trace_id: str
+        self,
+        method: str,
+        payload: JsonObject,
+        headers: dict[str, str],
+        trace_id: str,
+        *,
+        preserve_binary: bool = False,
     ) -> JsonObject:
         request_id = f"{trace_id}_{token_hex(8).upper()}"
         started = perf_counter()
@@ -125,7 +133,7 @@ class KscClient:
             log.bind(event="ksc_http_error").warning("KSC returned an HTTP error")
             raise KscError(f"KSC HTTP {response.status_code} in {method} (request {request_id})")
         try:
-            result = as_object(unwrap(response.json()), method)
+            result = as_object(unwrap(response.json(), preserve_binary=preserve_binary), method)
         except (ValueError, KscError) as exc:
             log.bind(event="ksc_invalid_response").warning("KSC returned an invalid response")
             if isinstance(exc, KscError):
@@ -160,8 +168,12 @@ class KscSession:
         self.headers = {"X-KSC-Session": session_id}
         self.trace_id = trace_id
 
-    async def call(self, method: str, **payload: Any) -> JsonObject:
-        return await self.client.request(method, payload, self.headers, self.trace_id)
+    async def call(
+        self, method: str, *, preserve_binary: bool = False, **payload: Any
+    ) -> JsonObject:
+        return await self.client.request(
+            method, payload, self.headers, self.trace_id, preserve_binary=preserve_binary
+        )
 
     async def result(self, method: str, **payload: Any) -> Any:
         response = await self.call(method, **payload)
