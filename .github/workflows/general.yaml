@@ -1,0 +1,15 @@
+name: General
+
+on: [push]
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    uses: ./.github/workflows/security.yaml
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      security-events: write
