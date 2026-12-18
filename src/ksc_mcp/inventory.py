@@ -224,6 +224,7 @@ class Inventory:
         params: JsonObject | None = None,
         offset: int = 0,
         limit: int = 25,
+        max_total: int | None = None,
     ) -> Page:
         response = await self.session.call(
             "SrvView.ResetIterator",
@@ -238,6 +239,11 @@ class Inventory:
         try:
             count_value = await self.session.result("SrvView.GetRecordCount", **iterator)
             total = as_count(count_value, name)
+            if max_total is not None and total > max_total:
+                raise KscError(
+                    f"KSC returned {total} source rows, exceeding the {max_total} row limit. "
+                    "Narrow the period or scope."
+                )
             count = min(limit, total - offset)
             if count <= 0:
                 return take_page([], offset, total)

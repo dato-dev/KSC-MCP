@@ -17,6 +17,13 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.datastructures import URL
 
+from .detection_workbook import build_detection_workbook
+from .detections import (
+    DEFAULT_DETECTION_PAGE_SIZE,
+    DetectionQuery,
+    DetectionReport,
+    detection_report,
+)
 from .event_workbook import build_event_workbook
 from .events import MAX_EVENT_EXPORT_SIZE, EventPage, EventQuery, EventSelection, search_event_page
 from .host_card import HostCardResult, build_host_card
@@ -90,6 +97,12 @@ class EventExport(EventSelection):
 class IncidentExport(IncidentSelection):
     download_url: str
     expires_in_seconds: int
+
+
+class DetectionExport(BaseModel):
+    download_url: str
+    expires_in_seconds: int
+    report: DetectionReport
 
 
 def is_export_request(request: Request) -> bool:
@@ -277,6 +290,39 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         """
         async with inventory("search_events") as ksc:
             return await search_event_page(ksc, query, offset, limit)
+
+    @mcp.tool(annotations=read_only)
+    async def report_detections(
+        query: DetectionQuery, offset: Offset = 0, limit: Limit = DEFAULT_DETECTION_PAGE_SIZE
+    ) -> DetectionReport:
+        """Report threat detections and linked handling events for a UTC detection period.
+
+        Optionally filter by host, direct group and outcome categories. KSC detection and
+        processing event IDs maintain the linkage. Distinguish unresolved results, missing
+        source fields and multiple outcomes. The summary describes all matching detail rows.
+        """
+        async with inventory("report_detections") as ksc:
+            return await detection_report(ksc, query, offset, limit)
+
+    @mcp.tool(annotations=create_export)
+    async def export_detections(query: DetectionQuery, ctx: Context) -> DetectionExport:
+        """Export all selected detections, summary and linked processing results to Excel.
+
+        Use the same query as report_detections. Counts and details come from one KSC scan.
+        Source queries exceeding the row limit must use a narrower period or scope.
+        The download link expires after ten minutes.
+        """
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_detections"), export_slots:
+            async with client.session() as session:
+                report = await detection_report(Inventory(session), query, 0, None)
+            return DetectionExport(
+                download_url=await download_url(
+                    base_url, "ksc-detections.xlsx", build_detection_workbook, report
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+                report=report.first_page(),
+            )
 
     @mcp.tool(annotations=read_only)
     async def list_incidents(

@@ -117,8 +117,9 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 23
+        assert len(tools) == 25
         assert {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]} == {
+            "export_detections",
             "export_events",
             "export_incidents",
             "export_group_software_versions",
@@ -2266,3 +2267,428 @@ async def test_incident_queue_empty_and_cursor_error(tool_name: str, cursor_erro
         assert selection["next_offset"] is None
         if tool_name == "list_incidents":
             assert selection["items"] == []
+
+
+@pytest.mark.anyio
+async def test_detection_report_correlates_events_and_deduplicates_source_rows() -> None:
+    query = {
+        "start_time": "2026-12-17T03:00:00+03:00",
+        "end_time": "2026-12-18T00:00:00Z",
+        "host_id": "host-a",
+        "group_id": 7,
+    }
+    timestamp = {"type": "datetime", "value": "2026-12-17T09:00:00Z"}
+
+    def detection(event_id: int) -> dict[str, Any]:
+        return {
+            "nEventVirus": {"type": "long", "value": event_id},
+            "tmVirusFoundTime": timestamp,
+            "sHostId": "host-a",
+            "sHostDisplName": "srv-a",
+            "nGroupId": 7,
+            "sGroupName": "Servers",
+            "sProductName": "KES",
+            "sVirusName": "Test.Threat",
+            "nEDetectionType": 61,
+            "sObject": "sample.exe",
+            "nVServer": 0,
+        }
+
+    cured = {
+        **detection(9007199254740993),
+        "nEventResult": {"type": "long", "value": 9007199254740998},
+        "sResultEvent": "GNRL_EV_OBJECT_CURED",
+        "nEViractResult": 1,
+        "sAction": "Cured",
+    }
+    rows = [
+        cured,
+        cured,
+        {key: value for key, value in cured.items() if key != "nVServer"},
+        {
+            **detection(9007199254740994),
+            "nEventResult": {"type": "long", "value": 0},
+            "nEViractResult": 0,
+        },
+        {key: value for key, value in detection(9007199254740995).items() if key != "sVirusName"},
+        {
+            **detection(9007199254740996),
+            "nEventResult": {"type": "long", "value": 501},
+            "nEViractResult": 4,
+            "sResultEvent": "GNRL_EV_OBJECT_REPORTED",
+        },
+        {
+            **detection(9007199254740996),
+            "nEventResult": {"type": "long", "value": 502},
+            "nEViractResult": 5,
+            "sResultEvent": "GNRL_EV_OBJECT_BLOCKED",
+        },
+        {**detection(9007199254740997), "nEventResult": {"type": "long", "value": 503}},
+        {key: value for key, value in detection(9007199254740998).items() if key != "nEventVirus"},
+    ]
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "detection-session"}
+            case "SrvView.ResetIterator":
+                assert payload["wstrViewName"] == "RptViractSrvViewName"
+                assert payload["wstrFilter"] == (
+                    '(&(|(tmVirusFoundTime=T"2026-12-17 00:00:00")'
+                    '(tmVirusFoundTime>T"2026-12-17 00:00:00"))'
+                    '(tmVirusFoundTime<T"2026-12-18 00:00:00")'
+                    '(sHostId="host-a")(nGroupId=7))'
+                )
+                assert payload["pParams"]["EDetectionTypeLoc"]["type"] == "params"
+                assert set(payload["pParams"]["EViractResultLoc"]["value"]) == set("012345")
+                assert set(payload["pParams"]) == {
+                    "EDetectionTypeLoc",
+                    "EDetectionEngineLoc",
+                    "EDetectionMethodLoc",
+                    "EViractResultLoc",
+                }
+                assert "sAccount" not in payload["vecFieldsToReturn"]
+                body = {"wstrIteratorId": "detections"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": len(rows)}
+            case "SrvView.GetRecordRange":
+                assert payload["wstrIteratorId"] == "detections"
+                body = {
+                    "pRecords": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {"type": "params", "value": row}
+                            for row in rows[payload["nStart"] : payload["nEnd"] + 1]
+                        ]
+                    }
+                }
+            case "SrvView.ReleaseIterator" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        response = await rpc(
+            client,
+            "tools/call",
+            {"name": "report_detections", "arguments": {"query": query, "limit": 2}},
+        )
+        first = response["structuredContent"]
+        response = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_detections",
+                "arguments": {"query": query, "offset": first["next_offset"], "limit": 4},
+            },
+        )
+        second = response["structuredContent"]
+        response = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_detections",
+                "arguments": {"query": {**query, "outcomes": ["unresolved", "source_unavailable"]}},
+            },
+        )
+        filtered = response["structuredContent"]
+
+    assert first["source_total_rows"] == 9
+    assert first["unfiltered_records"] == 6
+    assert first["total"] == 6
+    assert first["next_offset"] == 2
+    assert first["summary"]["identified_detections"] == 5
+    assert first["summary"]["unidentified_rows"] == 1
+    counts = first["summary"]["outcomes"]
+    assert sum(counts.values()) == 6
+    assert counts["cured"] == counts["unresolved"] == counts["multiple_results"] == 1
+    assert counts["source_unavailable"] == 2
+    assert counts["unknown_result"] == 1
+    first_detection = first["items"][0]
+    assert first_detection["detection_event_id"] == "9007199254740993"
+    assert first_detection["detection_name"] == "Test.Threat"
+    assert first_detection["detection_type"] == "trojan"
+    assert first_detection["host_id"] == "host-a"
+    assert first_detection["source_rows"] == 3
+    assert len(first_detection["processing_results"]) == 1
+    assert first_detection["processing_results"][0]["result_event_id"] == "9007199254740998"
+    assert first["items"][1]["outcome"] == "unresolved"
+    assert second["summary"] == first["summary"]
+    assert second["next_offset"] is None
+    assert second["items"][0]["outcome"] == "source_unavailable"
+    assert second["items"][0]["detection_name"] is None
+    assert second["items"][1]["outcome"] == "multiple_results"
+    assert [r["outcome"] for r in second["items"][1]["processing_results"]] == [
+        "reported",
+        "blocked",
+    ]
+    assert second["items"][2]["outcome"] == "unknown_result"
+    assert second["items"][3]["detection_event_id"] is None
+    assert filtered["total"] == 3
+    assert sum(filtered["summary"]["outcomes"].values()) == 3
+    assert methods.count("SrvView.ReleaseIterator") == 3
+
+
+@pytest.mark.anyio
+async def test_detection_export_matches_summary_and_preserves_distinct_result_events() -> None:
+    base = {
+        "tmVirusFoundTime": {"type": "datetime", "value": "2026-12-17T09:00:00Z"},
+        "sHostId": "host-a",
+        "sHostDisplName": "srv-a",
+        "nVServer": 0,
+        "sProductName": "KES",
+        "sVirusName": "=1+1",
+        "nEDetectionType": 60,
+    }
+    deleted = {
+        **base,
+        "nEventVirus": {"type": "long", "value": 9007199254740993},
+        "nEventResult": {"type": "long", "value": 9007199254740998},
+        "nEViractResult": 2,
+        "sResultEvent": "GNRL_EV_OBJECT_DELETED",
+    }
+    rows = [
+        deleted,
+        deleted,
+        {
+            **base,
+            "nEventVirus": {"type": "long", "value": 9007199254740994},
+            "nEventResult": {"type": "long", "value": 0},
+        },
+        {
+            **base,
+            "nEventVirus": {"type": "long", "value": 9007199254740995},
+            "nEventResult": {"type": "long", "value": 32},
+            "nEViractResult": 1,
+        },
+    ]
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "detection-session"}
+            case "SrvView.ResetIterator":
+                assert payload["wstrViewName"] == "RptViractSrvViewName"
+                body = {"wstrIteratorId": "detection-export"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": len(rows)}
+            case "SrvView.GetRecordRange":
+                body = {
+                    "pRecords": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {"type": "params", "value": row}
+                            for row in rows[payload["nStart"] : payload["nEnd"] + 1]
+                        ]
+                    }
+                }
+            case "SrvView.ReleaseIterator" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend, base_url="https://mcp.example.org") as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "export_detections",
+                "arguments": {
+                    "query": {
+                        "start_time": "2026-12-17T00:00:00Z",
+                        "end_time": "2026-12-18T00:00:00Z",
+                        "outcomes": ["deleted", "unresolved"],
+                    }
+                },
+            },
+        )
+        export = result["structuredContent"]
+        response = await client.get(export["download_url"])
+
+    assert response.status_code == 200
+    assert response.headers["Content-Disposition"] == 'attachment; filename="ksc-detections.xlsx"'
+    assert methods.count("SrvView.ResetIterator") == 1
+    assert methods[-2:] == ["SrvView.ReleaseIterator", "Session.EndSession"]
+    report = export["report"]
+    assert report["source_total_rows"] == 4
+    assert report["unfiltered_records"] == 3
+    assert report["total"] == 2
+    assert report["summary"]["source_rows"] == 3
+    assert report["summary"]["outcomes"]["deleted"] == 1
+    assert report["summary"]["outcomes"]["unresolved"] == 1
+    workbook = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert workbook.sheetnames == ["Сводка", "Детекты", "Результаты обработки"]
+        summary = list(workbook["Сводка"].values)
+        assert any(row[:2] == ("Начало периода (UTC)", "2026-12-17T00:00:00Z") for row in summary)
+        assert any(row[:2] == ("Строк источника по данным KSC", 4) for row in summary)
+        assert any(row[:2] == ("Детектов с ID", 2) for row in summary)
+        assert any(row[:2] == ("deleted", 1) for row in summary)
+        sheet = workbook["Детекты"]
+        header = next(sheet.values)
+        records = list(sheet.iter_rows(min_row=2))
+        assert len(records) == 2
+        id_cell = records[0][header.index("ID события обнаружения")]
+        assert id_cell.value == "9007199254740993"
+        assert id_cell.data_type == "s"
+        detection_name = records[0][header.index("Имя детекта")]
+        assert detection_name.value == "=1+1"
+        assert detection_name.data_type == "s"
+        evidence = list(workbook["Результаты обработки"].values)
+        assert len(evidence) == 3
+        assert evidence[1][evidence[0].index("ID события обработки")] == "9007199254740998"
+    finally:
+        workbook.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["empty", "cursor_error", "source_limit"])
+async def test_detection_report_handles_empty_failed_and_oversized_source(scenario: str) -> None:
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "detection-session"}
+            case "SrvView.ResetIterator":
+                body = {"wstrIteratorId": "detections"}
+            case "SrvView.GetRecordCount":
+                total = {"empty": 0, "cursor_error": 1, "source_limit": 20001}[scenario]
+                body = {"PxgRetVal": total}
+            case "SrvView.GetRecordRange":
+                assert scenario == "cursor_error"
+                return httpx.Response(200, json={"PxgError": {"code": 123}})
+            case "SrvView.ReleaseIterator" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_detections",
+                "arguments": {
+                    "query": {
+                        "start_time": "2026-12-17T00:00:00Z",
+                        "end_time": "2026-12-18T00:00:00Z",
+                    }
+                },
+            },
+        )
+    assert methods[-2:] == ["SrvView.ReleaseIterator", "Session.EndSession"]
+    if scenario == "empty":
+        report = result["structuredContent"]
+        assert report["items"] == []
+        assert report["total"] == 0
+        assert report["source_total_rows"] == 0
+        assert sum(report["summary"]["outcomes"].values()) == 0
+        assert report["next_offset"] is None
+    else:
+        assert result["isError"]
+        text = result["content"][0]["text"]
+        if scenario == "cursor_error":
+            assert "KSC error 123" in text
+        else:
+            assert "20001 source rows" in text and "20000 row limit" in text
+    if scenario != "cursor_error":
+        assert "SrvView.GetRecordRange" not in methods
+
+
+@pytest.mark.anyio
+async def test_detection_report_keeps_ambiguous_scopes_and_conflicting_results_separate() -> None:
+    base = {
+        "tmVirusFoundTime": {"type": "datetime", "value": "2026-12-17T09:00:00Z"},
+        "sProductName": "KES",
+        "sVirusName": "Test.Threat",
+        "nEDetectionType": 60,
+        "sHostId": "host-a",
+    }
+
+    def row(event: int, result: int, **fields: Any) -> dict[str, Any]:
+        return {
+            **base,
+            "nEventVirus": {"type": "long", "value": event},
+            "nEventResult": {"type": "long", "value": result},
+            **fields,
+        }
+
+    rows = [
+        row(7, 10, nVServer=0, sResultEvent="GNRL_EV_OBJECT_QUARANTINED", nEViractResult=0),
+        row(7, 10, nVServer=2, nEViractResult=3),
+        row(7, 10, nEViractResult=3),
+        row(8, 11, nVServer=0, sResultEvent="GNRL_EV_OBJECT_CURED", nEViractResult=1),
+        row(8, 11, nVServer=0, sResultEvent="GNRL_EV_OBJECT_NOTCURED", nEViractResult=3),
+        row(9, 12, nVServer=0, sResultEvent="GNRL_EV_OBJECT_BLOCKED"),
+        row(9, 0, nVServer=0),
+        {**base, "nEventVirus": {"type": "long", "value": 9}, "nVServer": 0},
+        row(10, 13, nVServer=0, sResultEvent="GNRL_EV_OBJECT_PASSED", nEViractResult=4),
+    ]
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "detection-session"}
+            case "SrvView.ResetIterator":
+                body = {"wstrIteratorId": "detections"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": len(rows)}
+            case "SrvView.GetRecordRange":
+                body = {
+                    "pRecords": {
+                        "KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row} for row in rows]
+                    }
+                }
+            case "SrvView.ReleaseIterator" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_detections",
+                "arguments": {
+                    "query": {
+                        "start_time": "2026-12-17T00:00:00Z",
+                        "end_time": "2026-12-18T00:00:00Z",
+                    }
+                },
+            },
+        )
+    report = result["structuredContent"]
+    assert report["summary"]["identified_detections"] == 5
+    assert report["summary"]["unidentified_rows"] == 1
+    assert report["summary"]["affected_hosts"] == 2
+    assert report["summary"]["records_without_host_scope"] == 1
+    assert report["total"] == 6
+    assert report["items"][0]["outcome"] == "quarantined"
+    assert report["items"][1]["outcome"] == "not_cured"
+    ambiguous = report["items"][2]
+    assert ambiguous["identity_status"] == "ambiguous_virtual_server"
+    assert ambiguous["outcome"] == "source_unavailable"
+    conflict = report["items"][3]
+    assert conflict["outcome"] == "conflicting_result"
+    assert conflict["source_quality"] == "conflicting"
+    assert len(conflict["processing_results"]) == 1
+    assert conflict["processing_results"][0]["source_rows"] == 2
+    assert report["items"][4]["outcome"] == "blocked"
+    assert report["items"][4]["source_quality"] == "incomplete"
+    assert len(report["items"][4]["processing_results"]) == 3
+    assert report["items"][5]["outcome"] == "passed"
