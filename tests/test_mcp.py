@@ -1,5 +1,6 @@
 import json
 import re
+from base64 import b64encode
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -103,8 +104,14 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
 
 @pytest.fixture
 def protection_backend(request: pytest.FixtureRequest) -> Callable[[httpx.Request], httpx.Response]:
-    recent = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
-    old = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    recent = {
+        "type": "datetime",
+        "value": (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    old = {
+        "type": "datetime",
+        "value": (datetime.now(UTC) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
     hosts = [
         {
             "KLHST_WKS_HOSTNAME": "host-a",
@@ -115,7 +122,7 @@ def protection_backend(request: pytest.FixtureRequest) -> Callable[[httpx.Reques
             "KLHST_WKS_STATUS_ID": 1,
             "KLHST_WKS_STATUS_MASK": (1 << 7) | (1 << 8),
             "KLHST_WKS_STATUS": 1 << 2,
-            "KLHST_WKS_LAST_NAGENT_CONNECTED": {"type": "datetime", "value": old},
+            "KLHST_WKS_LAST_NAGENT_CONNECTED": old,
             "KLHST_WKS_LAST_INFOUDATE": old,
             "KLHST_WKS_RTP_AV_BASES_TIME": old,
             "KLHST_WKS_NAG_VERSION": "15.0.0.12912",
@@ -184,12 +191,60 @@ def protection_backend(request: pytest.FixtureRequest) -> Callable[[httpx.Reques
             case "ChunkAccessor.GetItemsChunk":
                 start = payload["nStart"]
                 stop = start + payload["nCount"]
+                rows = selected[start:stop]
                 body = {
+                    "PxgRetVal": len(rows),
                     "pChunk": {
-                        "KLCSP_ITERATOR_ARRAY": [
-                            {"type": "params", "value": row} for row in selected[start:stop]
-                        ]
+                        "KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row} for row in rows]
+                    },
+                }
+            case "HostGroup.GetHostProducts":
+                host_id = payload["strHostName"]
+                if host_id == "host-c":
+                    return httpx.Response(403)
+                products = {}
+                if host_id in ("host-a", "host-b"):
+                    products = {
+                        "KES": {
+                            "type": "params",
+                            "value": {
+                                "12.5.0.0": {
+                                    "type": "params",
+                                    "value": {
+                                        "DisplayName": "Kaspersky Endpoint Security",
+                                        "ConnProdVersion": "12.5",
+                                    },
+                                },
+                            },
+                        }
                     }
+                body = {"PxgRetVal": products}
+            case "HostGroup.GetComponentsForProductOnHost":
+                assert payload["strProductName"] == "KES"
+                assert payload["strProductVersion"] == "12.5.0.0"
+                if payload["strHostName"] == "host-b":
+                    return httpx.Response(403)
+                assert payload["strHostName"] == "host-a"
+                body = {
+                    "PxgRetVal": [
+                        {
+                            "type": "params",
+                            "value": {
+                                "KLHST_PRCST_COMPONENT_ID": {
+                                    "type": "binary",
+                                    "value": b64encode(
+                                        bytes.fromhex("7275439F21EE4C799A1A6EF02CF53920")
+                                    ).decode(),
+                                },
+                                "KLHST_PRCST_COMPONENT_DN": "Endpoint Sensor",
+                                "KLHST_PRCST_COMPONENT_STATUS": 9,
+                                "KLHST_PRCST_COMPONENT_VERSION": {
+                                    "type": "long",
+                                    "value": 0x0002000100000005,
+                                },
+                            },
+                        }
+                    ]
                 }
             case "Session.EndSession" | "ChunkAccessor.Release":
                 body = {}
@@ -289,10 +344,15 @@ async def test_protection_report_distinguishes_status_reasons_and_stale_observat
     assert detail["rtp"]["state"] == "stopped"
     assert detail["agent_version"] == "15.0.0.12912"
     assert detail["protection_version"] == "12.5"
+    component = detail["managed_products"][0]["components"][0]
+    assert component["family"] == "edr"
+    assert component["version"] == "2.1.0.5"
+    assert component["status"]["state"] == "failed"
     second = later["structuredContent"]
     assert second["summary"] == summary
     assert second["hosts"][0]["group_path"] == "Managed/Servers/SQL"
     assert second["hosts"][0]["rtp"]["state"] == "running_recommended_settings"
+    assert second["hosts"][0]["managed_products"][0]["components"] is None
     assert second["hosts"][0]["reasons"][-1] == {"bit": 31, "reason": "unknown_reason"}
     assert second["next_offset"] is None
     missing = unknown["structuredContent"]["hosts"][0]
@@ -300,6 +360,7 @@ async def test_protection_report_distinguishes_status_reasons_and_stale_observat
     assert missing["agent_contact"]["quality"] == "unknown"
     assert missing["host_info"]["quality"] == "unknown"
     assert missing["components"]["edr"]["code"] is None
+    assert missing["managed_products"] is None
     direct_report = direct["structuredContent"]
     assert direct_report["total_hosts"] == 1
     assert direct_report["summary"]["status_counts"]["critical"] == 1
@@ -341,7 +402,7 @@ async def test_protection_export_has_all_hosts_and_summary_from_one_scan(
     assert report["next_offset"] == 25
     workbook = load_workbook(BytesIO(response.content), read_only=True)
     try:
-        assert workbook.sheetnames == ["Сводка по защите", "Хосты"]
+        assert workbook.sheetnames == ["Сводка по защите", "Хосты", "Компоненты"]
         summary = list(workbook["Сводка по защите"].values)
         assert any(row[:2] == ("Всего хостов", 28) for row in summary)
         assert any(row[:3] == ("Статус KSC", "critical", 1) for row in summary)
@@ -358,6 +419,12 @@ async def test_protection_export_has_all_hosts_and_summary_from_one_scan(
         assert rows[0]["Качество данных хоста"] == "stale"
         assert rows[1]["Путь группы"] == "Managed/Servers/SQL"
         assert rows[2]["Статус EDR"] == "unknown"
+        component_rows = list(workbook["Компоненты"].iter_rows(min_row=2))
+        assert len(component_rows) == 28
+        assert component_rows[0][8].value == "edr"
+        assert component_rows[0][11].value == "2.1.0.5"
+        assert component_rows[0][11].data_type == "s"
+        assert component_rows[1][6].value == "unavailable"
     finally:
         workbook.close()
 

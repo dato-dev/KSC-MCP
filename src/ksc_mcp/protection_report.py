@@ -1,11 +1,22 @@
+from base64 import b64decode
+from binascii import Error as BinaryDecodeError
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import Annotated, Literal
 
+from anyio import create_task_group
 from pydantic import BaseModel, ConfigDict, Field
 
-from .inventory import GROUP_PATH, HOST_ID, HostIdentity, Inventory, next_page_offset
-from .wire import JsonObject, as_id
+from .inventory import (
+    GROUP_PATH,
+    HOST_ID,
+    MAX_CONCURRENT_HOST_REQUESTS,
+    HostIdentity,
+    Inventory,
+    next_page_offset,
+)
+from .wire import JsonObject, KscError, as_id
 
 HostStatus = Literal["ok", "critical", "warning", "unknown"]
 DataQuality = Literal["fresh", "stale", "unknown"]
@@ -15,28 +26,32 @@ DEFAULT_STALE_AFTER_HOURS = 24
 DEFAULT_PROTECTION_PAGE_SIZE = 25
 
 HOST_STATUSES: dict[int, HostStatus] = {0: "ok", 1: "critical", 2: "warning"}
-STATUS_REASONS = (
-    "agent_inactive_while_host_visible",
-    "rtp_inactive_too_long",
-    "antivirus_not_running",
-    "detected_threats_above_threshold",
-    "rtp_settings_mismatch",
-    "antivirus_not_installed",
-    "full_scan_overdue",
-    "antivirus_bases_outdated",
-    "network_agent_contact_overdue",
-    "old_license",
-    "uncured_objects_above_threshold",
-    "reboot_overdue",
-    "incompatible_applications",
-    "vulnerabilities_detected",
-    "os_update_search_overdue",
-    "encryption_status_mismatch",
-    "mobile_policy_mismatch",
-    "unhandled_incidents",
-    "managed_product_status",
-    "disk_space_or_sync_problem",
-)
+STATUS_REASONS = {
+    0: "agent_inactive_while_host_visible",
+    1: "rtp_inactive_too_long",
+    2: "antivirus_not_running",
+    3: "detected_threats_above_threshold",
+    4: "rtp_settings_mismatch",
+    5: "antivirus_not_installed",
+    6: "full_scan_overdue",
+    7: "antivirus_bases_outdated",
+    8: "network_agent_contact_overdue",
+    9: "old_license",
+    10: "uncured_objects_above_threshold",
+    11: "reboot_overdue",
+    12: "incompatible_applications",
+    13: "vulnerabilities_detected",
+    14: "os_update_search_overdue",
+    15: "encryption_status_mismatch",
+    16: "mobile_policy_mismatch",
+    17: "unhandled_incidents",
+    18: "managed_product_status",
+    19: "disk_space_or_sync_problem",
+}
+HOST_VISIBLE_BIT = 0
+AGENT_INSTALLED_BIT = 2
+AGENT_ALIVE_BIT = 3
+PROTECTION_INSTALLED_BIT = 4
 RTP_STATES = {
     0: "unknown",
     1: "stopped",
@@ -65,6 +80,13 @@ COMPONENT_FIELDS = {
     "email_antivirus": "KLHST_WKS_EMAIL_AV_STATUS",
     "anti_spam": "KLHST_WKS_ANTI_SPAM_STATUS",
     "collaboration_server_protection": "KLHST_WKS_COLLAB_SRVS_STATUS",
+}
+KNOWN_COMPONENT_IDS = {
+    "59C431F07D5C4633AC7BFCB569A2B394": "anti_spam",
+    "952E730B74394BB8A3DC0005FF9896DF": "dlp",
+    "EC63B07296A940C59BDF8AA641D9FC21": "collaboration_server_protection",
+    "AD73C0B0F9C04982A6BED48998E7BB91": "email_antivirus",
+    "7275439F21EE4C799A1A6EF02CF53920": "edr",
 }
 PROTECTION_FIELDS = (
     "KLHST_WKS_STATUS_ID",
@@ -113,6 +135,22 @@ class ReasonCount(StatusReason):
     host_count: int
 
 
+class ManagedComponent(BaseModel):
+    component_id: str | None
+    family: str | None
+    name: str | None
+    status: StateReading
+    version: str | None
+
+
+class ManagedProductProtection(BaseModel):
+    product_id: str
+    version_key: str
+    display_name: str | None
+    product_version: str | None
+    components: list[ManagedComponent] | None
+
+
 class HostProtection(BaseModel):
     host: HostIdentity
     group_path: str | None
@@ -136,6 +174,7 @@ class HostProtection(BaseModel):
     rtp: StateReading
     rtp_error_code: int | None
     components: dict[str, StateReading]
+    managed_products: list[ManagedProductProtection] | None = None
 
     def matches(self, filters: ProtectionFilters) -> bool:
         return (
@@ -196,7 +235,7 @@ class GroupProtectionReport(BaseModel):
 
 
 def reason_for_bit(bit: int) -> str:
-    return STATUS_REASONS[bit] if bit < len(STATUS_REASONS) else "unknown_reason"
+    return STATUS_REASONS.get(bit, "unknown_reason")
 
 
 def observation(timestamp: str | None, now: datetime, stale_after: timedelta) -> Observation:
@@ -256,8 +295,8 @@ def protection_from_ksc(
             if read_flag(status_mask, bit)
         ]
     flags = read_code(row, "KLHST_WKS_STATUS")
-    agent_installed = read_flag(flags, 2)
-    agent_alive = read_flag(flags, 3)
+    agent_installed = read_flag(flags, AGENT_INSTALLED_BIT)
+    agent_alive = read_flag(flags, AGENT_ALIVE_BIT)
     agent_state = "unknown"
     if agent_installed is False:
         agent_state = "not_installed"
@@ -279,8 +318,8 @@ def protection_from_ksc(
         agent_state=agent_state,
         agent_installed=agent_installed,
         agent_alive=agent_alive,
-        host_visible=read_flag(flags, 0),
-        protection_installed=read_flag(flags, 4),
+        host_visible=read_flag(flags, HOST_VISIBLE_BIT),
+        protection_installed=read_flag(flags, PROTECTION_INSTALLED_BIT),
         protection_version=read_text(row, "KLHST_WKS_RTP_AV_VERSION"),
         last_antivirus_update=read_text(row, "KLHST_WKS_LAST_UPDATE"),
         antivirus_bases=observation(
@@ -293,6 +332,56 @@ def protection_from_ksc(
             for name, field in COMPONENT_FIELDS.items()
         },
     )
+
+
+def component_family(component_id: str | None) -> str | None:
+    if not component_id:
+        return None
+    try:
+        return KNOWN_COMPONENT_IDS.get(b64decode(component_id, validate=True).hex().upper())
+    except BinaryDecodeError, ValueError:
+        return None
+
+
+def managed_component(row: JsonObject) -> ManagedComponent:
+    component_id = read_text(row, "component_id")
+    return ManagedComponent(
+        component_id=component_id,
+        family=component_family(component_id),
+        name=read_text(row, "name"),
+        status=state_reading(row, "status", COMPONENT_STATES),
+        version=read_text(row, "version"),
+    )
+
+
+async def enrich_managed_products(inventory: Inventory, detail: HostProtection) -> None:
+    try:
+        products = await inventory.products(detail.host.host_id)
+    except KscError:
+        return
+    result = []
+    for product in products:
+        product_id = read_text(product, "product_id") or ""
+        version_key = read_text(product, "version_key") or ""
+        components = None
+        if product_id and version_key:
+            try:
+                rows = await inventory.component_details(
+                    detail.host.host_id, product_id, version_key
+                )
+                components = [managed_component(row) for row in rows]
+            except KscError:
+                pass
+        result.append(
+            ManagedProductProtection(
+                product_id=product_id,
+                version_key=version_key,
+                display_name=read_text(product, "DisplayName"),
+                product_version=read_text(product, "ConnProdVersion"),
+                components=components,
+            )
+        )
+    detail.managed_products = result
 
 
 async def group_protection_report(
@@ -342,6 +431,11 @@ async def group_protection_report(
             if matched_hosts >= offset and (limit is None or len(details) < limit):
                 details.append(host)
             matched_hosts += 1
+
+    for batch in batched(details, MAX_CONCURRENT_HOST_REQUESTS, strict=False):
+        async with create_task_group() as tasks:
+            for detail in batch:
+                tasks.start_soon(enrich_managed_products, inventory, detail)
 
     return GroupProtectionReport(
         group_id=group_id,

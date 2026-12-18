@@ -1,10 +1,11 @@
+from collections.abc import Callable
 from io import BytesIO
 
 from xlsxwriter import Workbook
 from xlsxwriter.format import Format
 from xlsxwriter.worksheet import Worksheet
 
-from .protection_report import COMPONENT_FIELDS, GroupProtectionReport
+from .protection_report import COMPONENT_FIELDS, GroupProtectionReport, HostProtection
 from .workbook import workbook_formats, write_row
 
 COMPONENT_LABELS = {
@@ -72,6 +73,47 @@ def yes_no(value: bool | None) -> str | None:
     return "Да" if value else "Нет"
 
 
+def reason_text(detail: HostProtection) -> str:
+    if detail.reasons is None:
+        return "unknown"
+    return "; ".join(f"{reason.bit}: {reason.reason}" for reason in detail.reasons)
+
+
+HOST_COLUMNS: tuple[tuple[str, Callable[[HostProtection], str | int | float | None]], ...] = (
+    ("ID хоста", lambda d: d.host.host_id),
+    ("Имя", lambda d: d.host.display_name),
+    ("FQDN", lambda d: d.host.fqdn),
+    ("ID группы", lambda d: d.host.group_id),
+    ("Путь группы", lambda d: d.group_path),
+    ("Статус KSC", lambda d: d.status),
+    ("Код статуса KSC", lambda d: d.status_code),
+    ("Причины (бит: причина)", reason_text),
+    ("Маска причин", lambda d: d.status_mask),
+    ("Причина от продукта", lambda d: d.product_status_details),
+    ("Обновление данных хоста UTC", lambda d: d.host_info.timestamp),
+    ("Качество данных хоста", lambda d: d.host_info.quality),
+    ("Давность данных, ч", lambda d: d.host_info.age_hours),
+    ("Последняя видимость UTC", lambda d: d.last_visible),
+    ("Состояние агента", lambda d: d.agent_state),
+    ("Агент установлен", lambda d: yes_no(d.agent_installed)),
+    ("Агент активен", lambda d: yes_no(d.agent_alive)),
+    ("Хост виден", lambda d: yes_no(d.host_visible)),
+    ("Последняя связь UTC", lambda d: d.agent_contact.timestamp),
+    ("Качество связи агента", lambda d: d.agent_contact.quality),
+    ("Давность связи, ч", lambda d: d.agent_contact.age_hours),
+    ("Версия агента", lambda d: d.agent_version),
+    ("Защита установлена", lambda d: yes_no(d.protection_installed)),
+    ("Версия защиты", lambda d: d.protection_version),
+    ("Последнее обновление антивируса UTC", lambda d: d.last_antivirus_update),
+    ("Дата баз UTC", lambda d: d.antivirus_bases.timestamp),
+    ("Качество баз", lambda d: d.antivirus_bases.quality),
+    ("Возраст баз, ч", lambda d: d.antivirus_bases.age_hours),
+    ("Статус RTP", lambda d: d.rtp.state),
+    ("Код RTP", lambda d: d.rtp.code),
+    ("Ошибка RTP", lambda d: d.rtp_error_code),
+)
+
+
 def write_hosts(sheet: Worksheet, report: GroupProtectionReport, header: Format) -> None:
     sheet.set_column("A:C", 26)
     sheet.set_column("D:D", 13)
@@ -80,37 +122,7 @@ def write_hosts(sheet: Worksheet, report: GroupProtectionReport, header: Format)
     sheet.set_column("H:H", 70)
     sheet.set_column("I:AO", 26)
     columns = (
-        "ID хоста",
-        "Имя",
-        "FQDN",
-        "ID группы",
-        "Путь группы",
-        "Статус KSC",
-        "Код статуса KSC",
-        "Причины (бит: причина)",
-        "Маска причин",
-        "Причина от продукта",
-        "Обновление данных хоста UTC",
-        "Качество данных хоста",
-        "Давность данных, ч",
-        "Последняя видимость UTC",
-        "Состояние агента",
-        "Агент установлен",
-        "Агент активен",
-        "Хост виден",
-        "Последняя связь UTC",
-        "Качество связи агента",
-        "Давность связи, ч",
-        "Версия агента",
-        "Защита установлена",
-        "Версия защиты",
-        "Последнее обновление антивируса UTC",
-        "Дата баз UTC",
-        "Качество баз",
-        "Возраст баз, ч",
-        "Статус RTP",
-        "Код RTP",
-        "Ошибка RTP",
+        *(label for label, _ in HOST_COLUMNS),
         *(
             column
             for name in COMPONENT_FIELDS
@@ -124,43 +136,8 @@ def write_hosts(sheet: Worksheet, report: GroupProtectionReport, header: Format)
     sheet.set_row(0, 32)
     write_row(sheet, 0, columns, header)
     for row, detail in enumerate(report.hosts, start=1):
-        reasons = (
-            "; ".join(f"{reason.bit}: {reason.reason}" for reason in detail.reasons)
-            if detail.reasons is not None
-            else "unknown"
-        )
         values = (
-            detail.host.host_id,
-            detail.host.display_name,
-            detail.host.fqdn,
-            detail.host.group_id,
-            detail.group_path,
-            detail.status,
-            detail.status_code,
-            reasons,
-            detail.status_mask,
-            detail.product_status_details,
-            detail.host_info.timestamp,
-            detail.host_info.quality,
-            detail.host_info.age_hours,
-            detail.last_visible,
-            detail.agent_state,
-            yes_no(detail.agent_installed),
-            yes_no(detail.agent_alive),
-            yes_no(detail.host_visible),
-            detail.agent_contact.timestamp,
-            detail.agent_contact.quality,
-            detail.agent_contact.age_hours,
-            detail.agent_version,
-            yes_no(detail.protection_installed),
-            detail.protection_version,
-            detail.last_antivirus_update,
-            detail.antivirus_bases.timestamp,
-            detail.antivirus_bases.quality,
-            detail.antivirus_bases.age_hours,
-            detail.rtp.state,
-            detail.rtp.code,
-            detail.rtp_error_code,
+            *(read_value(detail) for _, read_value in HOST_COLUMNS),
             *(
                 value
                 for name in COMPONENT_FIELDS
@@ -175,10 +152,81 @@ def write_hosts(sheet: Worksheet, report: GroupProtectionReport, header: Format)
     sheet.autofilter(0, 0, len(report.hosts), len(columns) - 1)
 
 
+def write_components(sheet: Worksheet, report: GroupProtectionReport, header: Format) -> None:
+    sheet.set_column("A:A", 27)
+    sheet.set_column("B:B", 45)
+    sheet.set_column("C:L", 25)
+    header.set_text_wrap()
+    sheet.set_row(0, 32)
+    sheet.set_row(0, 32)
+    write_row(
+        sheet,
+        0,
+        (
+            "ID хоста",
+            "Путь группы",
+            "ID продукта",
+            "Ключ версии продукта",
+            "Продукт",
+            "Версия продукта",
+            "Доступность компонентов",
+            "ID компонента",
+            "Тип компонента",
+            "Компонент",
+            "Статус компонента",
+            "Версия компонента",
+        ),
+        header,
+    )
+    row = 1
+    for detail in report.hosts:
+        identity = (detail.host.host_id, detail.group_path)
+        if not detail.managed_products:
+            availability = (
+                "unavailable" if detail.managed_products is None else "no_product_records"
+            )
+            write_row(sheet, row, (*identity, None, None, None, None, availability))
+            row += 1
+            continue
+        for product in detail.managed_products:
+            product_fields = (
+                *identity,
+                product.product_id,
+                product.version_key,
+                product.display_name,
+                product.product_version,
+            )
+            if not product.components:
+                availability = (
+                    "unavailable" if product.components is None else "no_component_records"
+                )
+                write_row(sheet, row, (*product_fields, availability))
+                row += 1
+                continue
+            for component in product.components:
+                write_row(
+                    sheet,
+                    row,
+                    (
+                        *product_fields,
+                        "available",
+                        component.component_id,
+                        component.family,
+                        component.name,
+                        component.status.state,
+                        component.version,
+                    ),
+                )
+                row += 1
+    sheet.freeze_panes(1, 2)
+    sheet.autofilter(0, 0, row - 1, 11)
+
+
 def build_protection_workbook(report: GroupProtectionReport) -> bytes:
     buffer = BytesIO()
     with Workbook(buffer, {"constant_memory": True}) as workbook:
         title, header = workbook_formats(workbook)
         write_summary(workbook.add_worksheet("Сводка по защите"), report, title, header)
         write_hosts(workbook.add_worksheet("Хосты"), report, header)
+        write_components(workbook.add_worksheet("Компоненты"), report, header)
     return buffer.getvalue()

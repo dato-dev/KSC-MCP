@@ -5,14 +5,20 @@ from typing import Literal
 from anyio import create_task_group
 from pydantic import BaseModel
 
-from .inventory import GROUP_PATH, HostIdentity, Inventory, filter_software, next_page_offset
+from .inventory import (
+    GROUP_PATH,
+    MAX_CONCURRENT_HOST_REQUESTS,
+    HostIdentity,
+    Inventory,
+    filter_software,
+    next_page_offset,
+)
 from .wire import JsonObject, KscError
 
 Product = Literal["multifactor", "rt_edr"]
 ProductSelection = Literal["both", "multifactor", "rt_edr"]
 InventoryStatus = Literal["found", "not_found", "no_data", "error"]
 INVENTORY_STATUSES: tuple[InventoryStatus, ...] = ("found", "not_found", "no_data", "error")
-MAX_CONCURRENT_INVENTORY_REQUESTS = 8
 DEFAULT_SOFTWARE_REPORT_PAGE_SIZE = 25
 
 
@@ -108,7 +114,7 @@ async def group_software_report(
     async def check(host_id: str) -> None:
         checked[host_id] = await read_host_software(inventory, host_id, products)
 
-    for batch in batched(enumerate(hosts.items()), MAX_CONCURRENT_INVENTORY_REQUESTS, strict=False):
+    for batch in batched(enumerate(hosts.items()), MAX_CONCURRENT_HOST_REQUESTS, strict=False):
         async with create_task_group() as tasks:
             for _, (host_id, _) in batch:
                 tasks.start_soon(check, host_id)

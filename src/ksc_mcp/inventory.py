@@ -63,6 +63,7 @@ TASK_FIELDS = ("strTask", "txtDisplayName", "TASK_NAME", "TASKID_PRODUCT_NAME")
 SOFTWARE_FIELDS = ("ProductID", "DisplayName", "DisplayVersion", "Publisher", "InstallDate")
 FIND_LIFETIME = 60
 HOST_CHUNK_SIZE = 100
+MAX_CONCURRENT_HOST_REQUESTS = 8
 MULTIFACTOR_NAMES = ("multifactor", "мультифактор")
 RT_EDR_NAMES = ("rtedr", "solaredr", "ртедр", "ртedr")
 SOFTWARE_FAMILIES = {
@@ -414,6 +415,12 @@ class Inventory:
         return products
 
     async def components(self, host_id: str, product_id: str, version: str) -> list[JsonObject]:
+        details = await self.component_details(host_id, product_id, version)
+        return [select(row, ("name", "status", "version")) for row in details]
+
+    async def component_details(
+        self, host_id: str, product_id: str, version: str
+    ) -> list[JsonObject]:
         method = "HostGroup.GetComponentsForProductOnHost"
         result = await self.session.result(
             method, strHostName=host_id, strProductName=product_id, strProductVersion=version
@@ -423,6 +430,7 @@ class Inventory:
             encoded = row.get("KLHST_PRCST_COMPONENT_VERSION")
             components.append(
                 {
+                    "component_id": row.get("KLHST_PRCST_COMPONENT_ID"),
                     "name": row.get("KLHST_PRCST_COMPONENT_DN"),
                     "status": row.get("KLHST_PRCST_COMPONENT_STATUS"),
                     "version": component_version(encoded),
