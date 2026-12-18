@@ -20,6 +20,17 @@ from starlette.datastructures import URL
 from .event_workbook import build_event_workbook
 from .events import MAX_EVENT_EXPORT_SIZE, EventPage, EventQuery, EventSelection, search_event_page
 from .host_card import HostCardResult, build_host_card
+from .incident_workbook import build_incident_workbook
+from .incidents import (
+    MAX_INCIDENT_EXPORT_SIZE,
+    IncidentCardResult,
+    IncidentId,
+    IncidentPage,
+    IncidentQuery,
+    IncidentSelection,
+    build_incident_card,
+    list_incident_page,
+)
 from .inventory import Inventory, Page
 from .logging import configure_logging, elapsed_ms
 from .protection_report import (
@@ -47,6 +58,7 @@ from .software_report import (
     group_software_report,
 )
 from .software_workbook import build_software_workbook
+from .time_period import UtcPeriod
 from .wire import JsonObject, KscClient, KscError
 
 EntityId = Annotated[str, Field(min_length=1, max_length=256, strict=True)]
@@ -55,6 +67,7 @@ GroupId = Annotated[int, Field(ge=0, le=2_147_483_647, strict=True)]
 Offset = Annotated[int, Field(ge=0, le=2_147_483_647, strict=True)]
 Limit = Annotated[int, Field(ge=1, le=100, strict=True)]
 EventExportLimit = Annotated[int, Field(ge=1, le=MAX_EVENT_EXPORT_SIZE, strict=True)]
+IncidentExportLimit = Annotated[int, Field(ge=1, le=MAX_INCIDENT_EXPORT_SIZE, strict=True)]
 
 
 class SoftwareReportExport(BaseModel):
@@ -70,6 +83,11 @@ class ProtectionReportExport(BaseModel):
 
 
 class EventExport(EventSelection):
+    download_url: str
+    expires_in_seconds: int
+
+
+class IncidentExport(IncidentSelection):
     download_url: str
     expires_in_seconds: int
 
@@ -259,6 +277,56 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         """
         async with inventory("search_events") as ksc:
             return await search_event_page(ksc, query, offset, limit)
+
+    @mcp.tool(annotations=read_only)
+    async def list_incidents(
+        query: IncidentQuery, offset: Offset = 0, limit: Limit = 25
+    ) -> IncidentPage:
+        """List KSC incidents by required UTC creation period, severity and handled flag.
+
+        Unhandled incidents and higher severity come first. Use host_id from search_hosts
+        to narrow the results. Use the incident ID to retrieve its card.
+        """
+        async with inventory("list_incidents") as ksc:
+            return await list_incident_page(ksc, query, offset, limit)
+
+    @mcp.tool(annotations=read_only)
+    async def get_incident_card(
+        incident_id: IncidentId, period: UtcPeriod | None = None
+    ) -> IncidentCardResult:
+        """Get a KSC incident by ID, including available affected host and product context.
+
+        Use event_context.timeline_query as query for search_events to retrieve chronological
+        context. By default the period extends one hour either side of incident creation.
+        Historical events queried by host and time do not establish an explicit incident link.
+        """
+        async with inventory("get_incident_card") as ksc:
+            return await build_incident_card(ksc, incident_id, period)
+
+    @mcp.tool(annotations=create_export)
+    async def export_incidents(
+        query: IncidentQuery,
+        ctx: Context,
+        offset: Offset = 0,
+        limit: IncidentExportLimit = MAX_INCIDENT_EXPORT_SIZE,
+    ) -> IncidentExport:
+        """Export selected incidents and queue counts by severity and handling state to Excel.
+
+        Use the same query as list_incidents. Export up to 10,000 rows from offset using one
+        KSC accessor; counts describe the exported rows. Use next_offset to export more.
+        The download link expires after ten minutes.
+        """
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_incidents"), export_slots:
+            async with client.session() as session:
+                report = await list_incident_page(Inventory(session), query, offset, limit)
+            return IncidentExport(
+                **report.model_dump(exclude={"items"}),
+                download_url=await download_url(
+                    base_url, "ksc-incidents.xlsx", build_incident_workbook, report
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+            )
 
     @mcp.tool(annotations=create_export)
     async def export_events(

@@ -14,6 +14,7 @@ HTTP, и по `PxgError`. [Протокол и примеры JSON](https://supp
 | Задачи | `HostTasksSrvView` привязывает локальную задачу к хосту и отдаёт её состояние. `GroupTasksSrvView` включает задачи вышестоящих групп и суммарный прогресс. Для определения статуса отдельного узла внутри групповой задачи предусмотрен итератор статусов `Tasks.ResetHostIteratorForTaskStatusEx`. [Локальные задачи](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00323.html), [групповые задачи](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00327.html), [статус на узлах](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00588_a6bcfb502e372e359915334fd90ad3bdb.html) |
 | Уязвимости хоста | `v_vapm_vulnerability` связывает находку с внутренним ID хоста. Для текущих находок фильтр проверяет отсутствие `tmDisappear`. Доступны CVE при наличии, оценка Kaspersky, дата обнаружения и признак назначенного исправления. [Поля VAPM](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00360.html) |
 | События | `EventsSrvViewName` возвращает события с 64-битным ID, временем публикации и регистрации, типом, важностью, хостом и продуктом. Фильтры периода строятся по `rise_time`, хост определяется по `hostname`, прямая группа — по `group_id`. Сортировка по `rise_time`, `event_db_id`, `KLVSRV_ID` выполняется на стороне KSC. Курсор `SrvView` освобождается после каждой выборки. [Поля событий](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00208.html), [синтаксис фильтра](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00001.html), [SrvView.ResetIterator](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00585_ae1e73fa1199127de4cd8dd9a0059b729.html) |
+| Инциденты | `HostGroup.FindIncidents` фильтрует `KLINCDT_ADDED`, `KLINCDT_SEVERITY`, `KLINCDT_IS_HANDLED`, `KLHST_WKS_HOSTNAME` и `KLINCDT_ID`. Результат читается через `ChunkAccessor` с освобождением дескриптора. Важность инцидента кодируется значениями 1–3. Карточка дополнительно получает контекст хоста и его управляемых продуктов. [FindIncidents](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00519_a5b76f3c6aa7737a9bb502a12c6186820.html), [атрибуты инцидента](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00092.html), [важность инцидента](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00034.html) |
 | Стороннее ПО | `InventoryApi.GetHostInvProducts` возвращает зарегистрированное на хосте ПО с полями `DisplayName` и `DisplayVersion`. [Инвентаризация хоста](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00526_a0f464854ef7836666be83a7fede55279.html) |
 | Версии ПО в группе | `HostGroup.FindHosts` выбирает хосты по прямой группе или по группе-предку и возвращает `grp_full_name`. Отчёт сопоставляет эту выборку с результатами `GetHostInvProducts` для каждого хоста. [Поля хоста](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00011.html), [фильтр по группе-предку](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00013.html) |
 | Управляемые продукты и компоненты | `GetHostProducts` даёт имя продукта и ключ версии, `GetComponentsForProductOnHost` — компоненты. Их версии состоят из четырёх 16-битных частей. [Продукты](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00519_a3462eed9c19e7c832333a09301a044aa.html), [компоненты](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00304.html) |
@@ -35,6 +36,13 @@ HTTP, и по `PxgError`. [Протокол и примеры JSON](https://supp
   учётной записи в рамках запроса. Для прямой группы используется `group_id`
   из представления событий, без автоматического включения вложенных групп.
   Курсор отдельного вызова MCP не фиксирует выборку между разными запросами.
+- Инцидент и историческое событие имеют разные идентификаторы. Документированное
+  уведомление `KLSRV_EV_INCIDENT_ADDED` содержит `KLINCDT_ID` и доступно через
+  `ConEvents`. В `EventsSrvViewName` нет этого поля. Хронологический запрос
+  карточки связывает события по известному `KLHST_WKS_HOSTNAME` и периоду.
+  Источник продукта не стандартизирован в общих атрибутах инцидента.
+  [Уведомление об инциденте](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00396.html),
+  [историческое представление событий](https://support.kaspersky.com/help/KSC/15/KSCAPI/a00208.html).
 
 На стенде стоит сверить ответы для одного известного хоста и его группы с
 консолью KSC, включая историческую и текущую находку и точные названия агентов.

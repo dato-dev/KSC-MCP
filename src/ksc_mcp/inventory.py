@@ -1,6 +1,6 @@
 import re
 from collections.abc import AsyncGenerator, Iterable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
 from pydantic import BaseModel
@@ -168,11 +168,10 @@ class Inventory:
             rows = await self.search_chunk(accessor, offset, count)
             return take_page(rows, offset, total)
 
-    @asynccontextmanager
-    async def search(
+    def search(
         self, method: str, filter_text: str, fields: tuple[str, ...], sort: str
-    ) -> AsyncGenerator[tuple[str | None, int]]:
-        result = await self.session.call(
+    ) -> AbstractAsyncContextManager[tuple[str | None, int]]:
+        return self.search_accessor(
             method,
             wstrFilter=filter_text,
             vecFieldsToReturn=fields,
@@ -180,13 +179,18 @@ class Inventory:
             pParams={"KLGRP_FIND_FROM_CUR_VS_ONLY": True},
             lMaxLifeTime=FIND_LIFETIME,
         )
-        total = as_count(result.get("PxgRetVal"), method)
-        if total == 0 and not result.get("strAccessor"):
-            yield None, total
+
+    @asynccontextmanager
+    async def search_accessor(
+        self, method: str, **payload: Any
+    ) -> AsyncGenerator[tuple[str | None, int]]:
+        result = await self.session.call(method, **payload)
+        if not result.get("strAccessor") and as_count(result.get("PxgRetVal"), method) == 0:
+            yield None, 0
             return
         accessor = as_id(result.get("strAccessor"), method)
         try:
-            yield accessor, total
+            yield accessor, as_count(result.get("PxgRetVal"), method)
         finally:
             await self.session.cleanup("ChunkAccessor.Release", {"strAccessor": accessor})
 

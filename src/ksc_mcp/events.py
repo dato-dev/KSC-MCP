@@ -1,9 +1,9 @@
-from datetime import UTC
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from .inventory import Inventory, text_filter
+from .time_period import UtcPeriod
 from .wire import JsonObject, KscError
 
 EventSeverity = Literal["information", "warning", "error", "critical"]
@@ -38,11 +38,7 @@ EVENT_FIELDS = (
 )
 
 
-class EventQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    start_time: Annotated[AwareDatetime, Field(description="Inclusive publication time in UTC")]
-    end_time: Annotated[AwareDatetime, Field(description="Exclusive publication time in UTC")]
+class EventQuery(UtcPeriod):
     host_id: (
         Annotated[
             str,
@@ -65,24 +61,13 @@ class EventQuery(BaseModel):
     severity: EventSeverity | None = None
 
     @model_validator(mode="after")
-    def validate_period(self) -> EventQuery:
-        self.start_time = self.start_time.astimezone(UTC)
-        self.end_time = self.end_time.astimezone(UTC)
-        if self.start_time.microsecond or self.end_time.microsecond:
-            raise ValueError("Event period must use whole seconds supported by KSC")
-        if self.start_time >= self.end_time:
-            raise ValueError("Event start_time must precede end_time")
+    def validate_filters(self) -> EventQuery:
         # Validate literal filters before starting a KSC session.
         self.filter_text()
         return self
 
     def filter_text(self) -> str:
-        start = self.start_time.isoformat(sep=" ", timespec="seconds").removesuffix("+00:00")
-        end = self.end_time.isoformat(sep=" ", timespec="seconds").removesuffix("+00:00")
-        filters = [
-            f'(|(rise_time=T"{start}")(rise_time>T"{start}"))',
-            f'(rise_time<T"{end}")',
-        ]
+        filters = self.period_filters("rise_time")
         if self.host_id is not None:
             filters.append(text_filter("hostname", self.host_id))
         if self.group_id is not None:

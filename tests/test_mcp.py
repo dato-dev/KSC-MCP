@@ -117,9 +117,10 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 20
+        assert len(tools) == 23
         assert {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]} == {
             "export_events",
+            "export_incidents",
             "export_group_software_versions",
             "export_group_protection",
         }
@@ -1706,3 +1707,514 @@ async def test_events_export_uses_one_cursor_and_preserves_selection_and_ids(
         assert events[0][description_index].data_type == "s"
     finally:
         workbook.close()
+
+
+@pytest.mark.anyio
+async def test_list_incidents_filters_queue_and_preserves_partial_chunks() -> None:
+    query = {
+        "start_time": "2026-12-17T03:00:00+03:00",
+        "end_time": "2026-12-18T00:00:00Z",
+        "severity": "critical",
+        "handled": False,
+        "host_id": "host-a",
+    }
+    incidents = [
+        {
+            "KLINCDT_ID": incident_id,
+            "KLINCDT_ADDED": {"type": "datetime", "value": "2026-12-17T09:00:00Z"},
+            "KLINCDT_SEVERITY": 3,
+            "KLINCDT_IS_HANDLED": False,
+            "KLINCDT_TYPE": "product-alert",
+            "KLINCDT_TYPE_DISPLAY_NAME": "Product alert",
+            "KLHST_WKS_HOSTNAME": "host-a",
+            "KLHST_WKS_DN": "srv-a",
+            "KLHST_WKS_LID": {"type": "long", "value": 9007199254740999},
+            "KLHST_WKS_GROUPID": 7,
+            "KLHSTUSER_PRINCIPAL": "private-user@example.org",
+        }
+        for incident_id in (9, 8, 7)
+    ]
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                return httpx.Response(200, json={"PxgRetVal": "incident-session"})
+            case "HostGroup.FindIncidents":
+                assert payload["strFilter"] == (
+                    '(&(|(KLINCDT_ADDED=T"2026-12-17 00:00:00")'
+                    '(KLINCDT_ADDED>T"2026-12-17 00:00:00"))'
+                    '(KLINCDT_ADDED<T"2026-12-18 00:00:00")'
+                    "(KLINCDT_SEVERITY=3)(KLINCDT_IS_HANDLED=0)"
+                    '(KLHST_WKS_HOSTNAME="host-a"))'
+                )
+                assert payload["pFieldsToOrder"] == [
+                    {"type": "params", "value": {"Name": field, "Asc": asc}}
+                    for field, asc in (
+                        ("KLINCDT_IS_HANDLED", True),
+                        ("KLINCDT_SEVERITY", False),
+                        ("KLINCDT_ADDED", False),
+                        ("KLINCDT_ID", False),
+                    )
+                ]
+                assert "KLHSTUSER_PRINCIPAL" not in payload["pFieldsToReturn"]
+                assert "pParams" not in payload
+                return httpx.Response(200, json={"strAccessor": "incidents", "PxgRetVal": 3})
+            case "ChunkAccessor.GetItemsChunk":
+                assert payload["strAccessor"] == "incidents"
+                start = payload["nStart"]
+                return httpx.Response(
+                    200,
+                    json={
+                        "PxgRetVal": 1,
+                        "pChunk": {
+                            "KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": incidents[start]}]
+                        },
+                    },
+                )
+            case "ChunkAccessor.Release" | "Session.EndSession":
+                return httpx.Response(200, json={})
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {"name": "list_incidents", "arguments": {"query": query, "limit": 2}},
+        )
+        page = result["structuredContent"]
+        following = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "list_incidents",
+                "arguments": {"query": query, "offset": page["next_offset"], "limit": 2},
+            },
+        )
+
+    assert page["total"] == 3
+    assert page["returned_count"] == 2
+    assert page["next_offset"] == 2
+    assert page["query"]["start_time"] == "2026-12-17T00:00:00Z"
+    assert [row["incident_id"] for row in page["items"]] == [9, 8]
+    incident = page["items"][0]
+    assert incident["severity_code"] == 3
+    assert incident["severity"] == "critical"
+    assert incident["handled"] is False
+    assert incident["handling_status"] == "unhandled"
+    assert incident["created_at"] == "2026-12-17T09:00:00Z"
+    assert incident["host_id"] == "host-a"
+    assert incident["host_db_id"] == "9007199254740999"
+    assert incident["host_name"] == "srv-a"
+    assert "private-user" not in json.dumps(page)
+    assert following["structuredContent"]["items"][0]["incident_id"] == 7
+    assert following["structuredContent"]["next_offset"] is None
+    assert methods.count("ChunkAccessor.Release") == 2
+    assert methods.count("Session.EndSession") == 2
+
+
+@pytest.mark.anyio
+async def test_incident_card_distinguishes_notification_identity_from_event_context() -> None:
+    incident = {
+        "KLINCDT_ID": 77,
+        "KLINCDT_ADDED": {"type": "datetime", "value": "2026-12-17T09:00:00Z"},
+        "KLINCDT_SEVERITY": 3,
+        "KLINCDT_IS_HANDLED": True,
+        "KLINCDT_TYPE": "product-alert",
+        "KLINCDT_TYPE_DISPLAY_NAME": "Product alert",
+        "KLINCDT_BODY": "Threat investigation context",
+        "KLHST_WKS_HOSTNAME": "host-a",
+        "KLHST_WKS_DN": "srv-a",
+        "GNRL_EXTRA_PARAMS": {
+            "type": "params",
+            "value": {"product_name": "KES", "CUSTOM_PARAM": "private context value"},
+        },
+    }
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "incident-session"}
+            case "HostGroup.FindIncidents":
+                assert payload["strFilter"] == "(KLINCDT_ID=77)"
+                assert "KLINCDT_BODY" in payload["pFieldsToReturn"]
+                assert "GNRL_EXTRA_PARAMS" in payload["pFieldsToReturn"]
+                body = {"strAccessor": "incident-card", "PxgRetVal": 1}
+            case "ChunkAccessor.GetItemsChunk":
+                body = {
+                    "PxgRetVal": 1,
+                    "pChunk": {"KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": incident}]},
+                }
+            case "HostGroup.GetHostInfo":
+                assert payload["strHostName"] == "host-a"
+                body = {
+                    "PxgRetVal": {
+                        "KLHST_WKS_HOSTNAME": "host-a",
+                        "KLHST_WKS_FQDN": "srv-a.example.org",
+                        "KLHST_WKS_OS_NAME": "Linux",
+                    }
+                }
+            case "HostGroup.GetHostProducts":
+                assert payload["strHostName"] == "host-a"
+                body = {"PxgRetVal": {"KES": {"12": {"DisplayName": "Endpoint Security"}}}}
+            case "SrvView.ResetIterator":
+                assert payload["wstrViewName"] == "EventsSrvViewName"
+                assert payload["wstrFilter"] == (
+                    '(&(|(rise_time=T"2026-12-17 08:00:00")'
+                    '(rise_time>T"2026-12-17 08:00:00"))'
+                    '(rise_time<T"2026-12-17 10:00:00")(hostname="host-a"))'
+                )
+                body = {"wstrIteratorId": "event-context"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": 1}
+            case "SrvView.GetRecordRange":
+                body = {
+                    "pRecords": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {
+                                "type": "params",
+                                "value": {
+                                    "event_db_id": {"type": "long", "value": 99},
+                                    "hostname": "host-a",
+                                    "rise_time": {
+                                        "type": "datetime",
+                                        "value": "2026-12-17T09:00:00Z",
+                                    },
+                                },
+                            }
+                        ]
+                    }
+                }
+            case "ChunkAccessor.Release" | "Session.EndSession" | "SrvView.ReleaseIterator":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client, "tools/call", {"name": "get_incident_card", "arguments": {"incident_id": 77}}
+        )
+        card_result = result["structuredContent"]
+        card = card_result["card"]
+        chronology = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "search_events",
+                "arguments": {"query": card["event_context"]["timeline_query"]},
+            },
+        )
+
+    assert card_result["status"] == "found"
+    assert card["incident"]["incident_id"] == 77
+    assert card["incident"]["handling_status"] == "handled"
+    assert card["body"] == "Threat investigation context"
+    assert card["source_product"] == "KES"
+    assert card["source_product_attribute"] == "GNRL_EXTRA_PARAMS.product_name"
+    assert card["host"]["fqdn"] == "srv-a.example.org"
+    assert card["managed_products"][0]["product_id"] == "KES"
+    assert card["unavailable_sections"] == []
+    assert "private context value" not in json.dumps(card)
+    context = card["event_context"]
+    assert context["incident_id"] == 77
+    assert context["notification_event_type"] == "KLSRV_EV_INCIDENT_ADDED"
+    assert context["notification_id_field"] == "KLINCDT_ID"
+    assert context["explicit_event_ids"] is None
+    assert context["explicit_link_status"] == "not_exposed_by_historical_view"
+    assert context["timeline_relationship"] == "host_and_time_context"
+    assert chronology["structuredContent"]["items"][0]["event_id"] == "99"
+    assert methods.count("ChunkAccessor.Release") == 1
+    assert methods.count("SrvView.ReleaseIterator") == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("scenario", ["not_found", "no_host", "host_unavailable"])
+async def test_incident_card_preserves_records_with_missing_context(scenario: str) -> None:
+    row = {
+        "KLINCDT_ID": 77,
+        "KLINCDT_SEVERITY": 2,
+        "KLINCDT_ADDED": {"type": "datetime", "value": "2026-12-17T09:00:00Z"},
+        "KLINCDT_BODY": "Incident description",
+    }
+    if scenario == "host_unavailable":
+        row["KLHST_WKS_HOSTNAME"] = "removed-host"
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "incident-session"}
+            case "HostGroup.FindIncidents":
+                body = (
+                    {"PxgRetVal": 0}
+                    if scenario == "not_found"
+                    else {"PxgRetVal": 1, "strAccessor": "incident-card"}
+                )
+            case "ChunkAccessor.GetItemsChunk":
+                body = {
+                    "PxgRetVal": 1,
+                    "pChunk": {"KLCSP_ITERATOR_ARRAY": [{"type": "params", "value": row}]},
+                }
+            case "HostGroup.GetHostInfo" | "HostGroup.GetHostProducts":
+                assert scenario == "host_unavailable"
+                return httpx.Response(403)
+            case "ChunkAccessor.Release" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "get_incident_card",
+                "arguments": {
+                    "incident_id": 77,
+                    "period": {
+                        "start_time": "2026-12-16T00:00:00Z",
+                        "end_time": "2026-12-18T00:00:00Z",
+                    },
+                },
+            },
+        )
+    response = result["structuredContent"]
+    if scenario == "not_found":
+        assert response == {"incident_id": 77, "status": "not_found", "card": None}
+        assert methods == ["Session.StartSession", "HostGroup.FindIncidents", "Session.EndSession"]
+        return
+
+    assert response["status"] == "found"
+    card = response["card"]
+    assert card["incident"]["handling_status"] == "unknown"
+    assert card["incident"]["handled"] is None
+    assert card["incident"]["severity"] == "warning"
+    assert card["host"] is None
+    assert card["managed_products"] is None
+    assert card["source_product"] is None
+    assert {"host", "managed_products", "source_product"} <= set(card["unavailable_sections"])
+    if scenario == "no_host":
+        assert card["event_context"]["timeline_query"] is None
+        assert card["event_context"]["timeline_unavailable_reason"] == "host_id_unavailable"
+        assert "event_context" in card["unavailable_sections"]
+        assert "HostGroup.GetHostInfo" not in methods
+    else:
+        timeline = card["event_context"]["timeline_query"]
+        assert timeline["host_id"] == "removed-host"
+        assert timeline["start_time"] == "2026-12-16T00:00:00Z"
+        assert timeline["end_time"] == "2026-12-18T00:00:00Z"
+    assert methods.count("ChunkAccessor.Release") == 1
+    assert methods[-1] == "Session.EndSession"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("severity", ["error", "unknown"])
+async def test_incident_query_rejects_non_incident_severity(severity: str) -> None:
+    def reject(_: httpx.Request) -> httpx.Response:
+        pytest.fail("Invalid incident severity must not contact KSC")
+
+    async with mcp_client(reject) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "list_incidents",
+                "arguments": {
+                    "query": {
+                        "start_time": "2026-12-17T00:00:00Z",
+                        "end_time": "2026-12-18T00:00:00Z",
+                        "severity": severity,
+                    }
+                },
+            },
+        )
+    assert result["isError"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cursor_error", [False, True])
+async def test_incident_export_uses_one_accessor_and_summarizes_selected_queue(
+    cursor_error: bool,
+) -> None:
+    rows = [
+        {
+            "KLINCDT_ID": 203 - index,
+            "KLINCDT_SEVERITY": 3 if index < 67 else 2 if index < 134 else 1,
+            "KLINCDT_ADDED": {"type": "datetime", "value": "2026-12-17T09:00:00Z"},
+            "KLINCDT_IS_HANDLED": True,
+            "KLINCDT_TYPE": "product-alert",
+            "KLINCDT_TYPE_DISPLAY_NAME": "=1+1",
+            "KLHST_WKS_HOSTNAME": "host-a",
+            "KLHST_WKS_DN": "srv-a",
+        }
+        for index in range(203)
+    ]
+    methods = []
+    chunks = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        payload = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "incident-session"}
+            case "HostGroup.FindIncidents":
+                assert payload["strFilter"] == (
+                    '(&(|(KLINCDT_ADDED=T"2026-12-17 00:00:00")'
+                    '(KLINCDT_ADDED>T"2026-12-17 00:00:00"))'
+                    '(KLINCDT_ADDED<T"2026-12-18 00:00:00")(KLINCDT_IS_HANDLED=1))'
+                )
+                body = {"strAccessor": "incident-export", "PxgRetVal": 203}
+            case "ChunkAccessor.GetItemsChunk":
+                start, count = payload["nStart"], payload["nCount"]
+                chunks.append((start, count))
+                if cursor_error and len(chunks) == 2:
+                    return httpx.Response(200, json={"PxgError": {"code": 123}})
+                selected = rows[start : start + count]
+                body = {
+                    "PxgRetVal": len(selected),
+                    "pChunk": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {"type": "params", "value": row} for row in selected
+                        ]
+                    },
+                }
+            case "ChunkAccessor.Release" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend, base_url="https://mcp.example.org") as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "export_incidents",
+                "arguments": {
+                    "query": {
+                        "start_time": "2026-12-17T00:00:00Z",
+                        "end_time": "2026-12-18T00:00:00Z",
+                        "handled": True,
+                    },
+                    "offset": 1,
+                    "limit": 201,
+                },
+            },
+        )
+        if not cursor_error:
+            export = result["structuredContent"]
+            response = await client.get(export["download_url"])
+
+    assert methods.count("HostGroup.FindIncidents") == 1
+    assert chunks == [(1, 200), (201, 1)]
+    assert methods[-2:] == ["ChunkAccessor.Release", "Session.EndSession"]
+    if cursor_error:
+        assert result["isError"]
+        assert "download_url" not in result.get("structuredContent", {})
+        return
+
+    assert response.status_code == 200
+    assert response.headers["Content-Disposition"] == 'attachment; filename="ksc-incidents.xlsx"'
+    assert export["total"] == 203
+    assert export["offset"] == 1
+    assert export["returned_count"] == 201
+    assert export["next_offset"] == 202
+    workbook = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert workbook.sheetnames == ["Сводка", "Инциденты"]
+        summary = list(workbook["Сводка"].values)
+        assert any(row[:2] == ("Начало периода (UTC)", "2026-12-17T00:00:00Z") for row in summary)
+        assert any(row[:2] == ("Обработка", "Обработанные") for row in summary)
+        assert any(row[:2] == ("Всего инцидентов по данным KSC", 203) for row in summary)
+        assert any(row[:2] == ("Выгружено инцидентов", 201) for row in summary)
+        assert any(row[:6] == ("Обработанные", 68, 67, 66, 0, 201) for row in summary)
+        sheet = workbook["Инциденты"]
+        header = next(sheet.values)
+        details = list(sheet.iter_rows(min_row=2))
+        assert len(details) == 201
+        assert details[0][header.index("ID инцидента")].value == 202
+        assert details[-1][header.index("ID инцидента")].value == 2
+        label = details[0][header.index("Название типа инцидента")]
+        assert label.value == "=1+1"
+        assert label.data_type == "s"
+    finally:
+        workbook.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cursor_error", [False, True])
+@pytest.mark.parametrize("tool_name", ["list_incidents", "export_incidents"])
+async def test_incident_queue_empty_and_cursor_error(tool_name: str, cursor_error: bool) -> None:
+    methods = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "incident-session"}
+            case "HostGroup.FindIncidents":
+                body = {"PxgRetVal": 1 if cursor_error else 0, "strAccessor": "incident-queue"}
+            case "ChunkAccessor.GetItemsChunk":
+                assert cursor_error
+                return httpx.Response(200, json={"PxgError": {"code": 123}})
+            case "ChunkAccessor.Release":
+                assert json.loads(request.content) == {"strAccessor": "incident-queue"}
+                body = {}
+            case "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(f"Unexpected KSC method {method}")
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": tool_name,
+                "arguments": {
+                    "query": {
+                        "start_time": "2026-12-17T00:00:00Z",
+                        "end_time": "2026-12-18T00:00:00Z",
+                    }
+                },
+            },
+        )
+        if not cursor_error and tool_name == "export_incidents":
+            download = await client.get(result["structuredContent"]["download_url"])
+            assert download.status_code == 200
+            workbook = load_workbook(BytesIO(download.content), read_only=True)
+            try:
+                assert len(list(workbook["Инциденты"].values)) == 1
+                assert any(
+                    row[:2] == ("Выгружено инцидентов", 0) for row in workbook["Сводка"].values
+                )
+            finally:
+                workbook.close()
+    assert methods[-2:] == ["ChunkAccessor.Release", "Session.EndSession"]
+    if cursor_error:
+        assert result["isError"]
+        assert "KSC error 123" in result["content"][0]["text"]
+    else:
+        assert "ChunkAccessor.GetItemsChunk" not in methods
+        selection = result["structuredContent"]
+        assert selection["total"] == 0
+        assert selection["returned_count"] == 0
+        assert selection["next_offset"] is None
+        if tool_name == "list_incidents":
+            assert selection["items"] == []
