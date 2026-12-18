@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from secrets import token_hex
+from ssl import SSLCertVerificationError, SSLError
 from time import perf_counter
 from typing import Any
 
@@ -18,6 +19,32 @@ WRAPPED_TYPES = {"params", "array", "date", "datetime", "long", "double", "float
 
 class KscError(RuntimeError):
     pass
+
+
+def connection_error_chain(error: BaseException) -> list[JsonObject]:
+    chain = []
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        cause = pending.pop()
+        if id(cause) in seen:
+            continue
+        seen.add(id(cause))
+        details: JsonObject = {"type": type(cause).__name__}
+        if isinstance(cause, OSError) and cause.errno is not None:
+            details["errno"] = cause.errno
+        if isinstance(cause, SSLError):
+            details["ssl_reason"] = getattr(cause, "reason", None)
+        if isinstance(cause, SSLCertVerificationError):
+            details["verify_code"] = getattr(cause, "verify_code", None)
+        chain.append(details)
+        if isinstance(cause, BaseExceptionGroup):
+            pending.extend(reversed(cause.exceptions))
+        if cause.__cause__ is not None:
+            pending.append(cause.__cause__)
+        elif cause.__context__ is not None:
+            pending.append(cause.__context__)
+    return chain
 
 
 def unwrap(value: Any) -> Any:
@@ -62,6 +89,7 @@ class KscClient:
     def __init__(self, http: httpx.AsyncClient, settings: Settings) -> None:
         self.http = http
         self.login_headers = settings.login_headers()
+        self.verify_tls = settings.ksc_verify_tls
 
     async def request(
         self, method: str, payload: JsonObject, headers: dict[str, str], trace_id: str
@@ -84,6 +112,8 @@ class KscClient:
             log.bind(
                 event="ksc_connection_error",
                 error_type=type(exc).__name__,
+                error_chain=connection_error_chain(exc),
+                ksc_verify_tls=self.verify_tls,
                 duration_ms=elapsed_ms(started),
             ).warning("KSC connection failed")
             raise KscError(f"KSC connection failed in {method} (request {request_id})") from exc

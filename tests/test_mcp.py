@@ -1,3 +1,4 @@
+import errno
 import json
 import re
 import ssl
@@ -1308,3 +1309,37 @@ async def test_json_logs_correlate_mcp_and_ksc_without_logging_payloads() -> Non
     assert "private-" not in output.getvalue()
     assert "secret-ksc-password" not in output.getvalue()
     assert TOKEN not in output.getvalue()
+
+
+@pytest.mark.anyio
+async def test_connection_error_log_preserves_underlying_error_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KSC_VERIFY_TLS", "true")
+    monkeypatch.delenv("KSC_CA_FILE", raising=False)
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        try:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "private address")
+        except ConnectionRefusedError as cause:
+            raise httpx.ConnectError("private request details", request=request) from cause
+
+    output = StringIO()
+    sink = logger.add(output, format="{message}", serialize=True, level="DEBUG")
+    try:
+        async with mcp_client(backend) as client:
+            result = await rpc(client, "tools/call", {"name": "list_groups", "arguments": {}})
+    finally:
+        logger.remove(sink)
+
+    assert result["isError"]
+    records = [json.loads(line)["record"] for line in output.getvalue().splitlines()]
+    error = next(
+        record["extra"] for record in records if record["extra"]["event"] == "ksc_connection_error"
+    )
+    assert error["error_chain"] == [
+        {"type": "ConnectError"},
+        {"type": "ConnectionRefusedError", "errno": errno.ECONNREFUSED},
+    ]
+    assert error["ksc_verify_tls"] is True
+    assert "private" not in output.getvalue()
