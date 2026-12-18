@@ -10,7 +10,7 @@ import httpx
 from loguru import logger
 
 from .logging import elapsed_ms
-from .settings import Settings
+from .settings import KscScope, Settings
 
 type JsonObject = dict[str, Any]
 
@@ -90,6 +90,9 @@ class KscClient:
         self.http = http
         self.login_headers = settings.login_headers()
         self.verify_tls = settings.ksc_verify_tls
+        self.scope = KscScope(
+            server_url=str(settings.ksc_url).rstrip("/"), virtual_server=settings.ksc_virtual_server
+        )
 
     async def request(
         self, method: str, payload: JsonObject, headers: dict[str, str], trace_id: str

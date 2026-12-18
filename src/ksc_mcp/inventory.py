@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .settings import KscScope
 from .wire import JsonObject, KscError, KscSession, as_count, as_id, as_object, as_rows
 
 HOST_ID = "KLHST_WKS_HOSTNAME"
@@ -151,6 +152,10 @@ def page_records(response: JsonObject, key: str, expected: int) -> list[JsonObje
 class Inventory:
     def __init__(self, session: KscSession) -> None:
         self.session = session
+
+    @property
+    def scope(self) -> KscScope:
+        return self.session.client.scope
 
     async def find(
         self,

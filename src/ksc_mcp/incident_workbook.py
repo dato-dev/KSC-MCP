@@ -35,6 +35,9 @@ def write_summary(sheet: Worksheet, report: IncidentPage, title: Format, header:
     metadata = (
         ("Начало периода (UTC)", query.start_time.isoformat().replace("+00:00", "Z")),
         ("Конец периода (UTC, не включительно)", query.end_time.isoformat().replace("+00:00", "Z")),
+        ("Сервер KSC", report.scope.server_url),
+        ("Виртуальный сервер", report.scope.virtual_server or "Не задан"),
+        ("Область", "Хост" if query.host_id is not None else "Доступная область KSC"),
         ("ID хоста", query.host_id),
         ("Важность", SEVERITY_LABELS[query.severity] if query.severity else "Все"),
         ("Обработка", handling),

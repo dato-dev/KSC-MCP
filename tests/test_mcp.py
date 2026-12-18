@@ -1473,6 +1473,7 @@ async def test_search_events_filters_and_pages_chronologically() -> None:
     assert page["returned_count"] == 2
     assert page["next_offset"] == 2
     assert page["query"]["start_time"] == "2026-12-17T00:00:00Z"
+    assert page["scope"]["server_url"] == "https://ksc.example.org:13299"
     assert [row["event_id"] for row in page["items"]] == [
         "9007199254740993",
         "9007199254740994",
@@ -1818,7 +1819,10 @@ async def test_list_incidents_filters_queue_and_preserves_partial_chunks() -> No
 
 
 @pytest.mark.anyio
-async def test_incident_card_distinguishes_notification_identity_from_event_context() -> None:
+async def test_incident_card_distinguishes_notification_identity_from_event_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KSC_VIRTUAL_SERVER", "lab-vs")
     incident = {
         "KLINCDT_ID": 77,
         "KLINCDT_ADDED": {"type": "datetime", "value": "2026-12-17T09:00:00Z"},
@@ -1831,7 +1835,15 @@ async def test_incident_card_distinguishes_notification_identity_from_event_cont
         "KLHST_WKS_DN": "srv-a",
         "GNRL_EXTRA_PARAMS": {
             "type": "params",
-            "value": {"product_name": "KES", "CUSTOM_PARAM": "private context value"},
+            "value": {
+                "product_name": "KES",
+                "TEST_STRING": "custom context value",
+                "TEST_INT": 17,
+                "details": {"action": "scan"},
+                "access_token": "private token value",
+                "credentials": {"password": "private nested password"},
+                "oversized": "x" * 17000,
+            },
         },
     }
     methods = []
@@ -1842,6 +1854,7 @@ async def test_incident_card_distinguishes_notification_identity_from_event_cont
         payload = json.loads(request.content)
         match method:
             case "Session.StartSession":
+                assert request.headers["X-KSC-VServer"] == b64encode(b"lab-vs").decode()
                 body = {"PxgRetVal": "incident-session"}
             case "HostGroup.FindIncidents":
                 assert payload["strFilter"] == "(KLINCDT_ID=77)"
@@ -1915,6 +1928,10 @@ async def test_incident_card_distinguishes_notification_identity_from_event_cont
         )
 
     assert card_result["status"] == "found"
+    assert card_result["scope"] == {
+        "server_url": "https://ksc.example.org:13299",
+        "virtual_server": "lab-vs",
+    }
     assert card["incident"]["incident_id"] == 77
     assert card["incident"]["handling_status"] == "handled"
     assert card["body"] == "Threat investigation context"
@@ -1922,8 +1939,20 @@ async def test_incident_card_distinguishes_notification_identity_from_event_cont
     assert card["source_product_attribute"] == "GNRL_EXTRA_PARAMS.product_name"
     assert card["host"]["fqdn"] == "srv-a.example.org"
     assert card["managed_products"][0]["product_id"] == "KES"
-    assert card["unavailable_sections"] == []
-    assert "private context value" not in json.dumps(card)
+    assert card["application_context"] == {
+        "product_name": "KES",
+        "TEST_STRING": "custom context value",
+        "TEST_INT": 17,
+        "details": {"action": "scan"},
+    }
+    assert card["application_context_omitted_fields"] == [
+        "access_token",
+        "credentials",
+        "oversized",
+    ]
+    assert card["unavailable_sections"] == ["application_context_partial"]
+    assert "private token value" not in json.dumps(card)
+    assert "private nested password" not in json.dumps(card)
     context = card["event_context"]
     assert context["incident_id"] == 77
     assert context["notification_event_type"] == "KLSRV_EV_INCIDENT_ADDED"
@@ -1932,6 +1961,7 @@ async def test_incident_card_distinguishes_notification_identity_from_event_cont
     assert context["explicit_link_status"] == "not_exposed_by_historical_view"
     assert context["timeline_relationship"] == "host_and_time_context"
     assert chronology["structuredContent"]["items"][0]["event_id"] == "99"
+    assert chronology["structuredContent"]["scope"] == card_result["scope"]
     assert methods.count("ChunkAccessor.Release") == 1
     assert methods.count("SrvView.ReleaseIterator") == 1
 
@@ -1992,7 +2022,10 @@ async def test_incident_card_preserves_records_with_missing_context(scenario: st
         )
     response = result["structuredContent"]
     if scenario == "not_found":
-        assert response == {"incident_id": 77, "status": "not_found", "card": None}
+        assert response["incident_id"] == 77
+        assert response["status"] == "not_found"
+        assert response["card"] is None
+        assert response["scope"]["server_url"] == "https://ksc.example.org:13299"
         assert methods == ["Session.StartSession", "HostGroup.FindIncidents", "Session.EndSession"]
         return
 
@@ -2139,6 +2172,7 @@ async def test_incident_export_uses_one_accessor_and_summarizes_selected_queue(
         summary = list(workbook["Сводка"].values)
         assert any(row[:2] == ("Начало периода (UTC)", "2026-12-17T00:00:00Z") for row in summary)
         assert any(row[:2] == ("Обработка", "Обработанные") for row in summary)
+        assert any(row[:2] == ("Сервер KSC", "https://ksc.example.org:13299") for row in summary)
         assert any(row[:2] == ("Всего инцидентов по данным KSC", 203) for row in summary)
         assert any(row[:2] == ("Выгружено инцидентов", 201) for row in summary)
         assert any(row[:6] == ("Обработанные", 68, 67, 66, 0, 201) for row in summary)

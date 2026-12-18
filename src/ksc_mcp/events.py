@@ -1,8 +1,9 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 from .inventory import Inventory, text_filter
+from .settings import KscScope
 from .time_period import UtcPeriod
 from .wire import JsonObject, KscError
 
@@ -39,6 +40,8 @@ EVENT_FIELDS = (
 
 
 class EventQuery(UtcPeriod):
+    start_time: Annotated[AwareDatetime, Field(description="Inclusive publication time in UTC")]
+    end_time: Annotated[AwareDatetime, Field(description="Exclusive publication time in UTC")]
     host_id: (
         Annotated[
             str,
@@ -131,6 +134,7 @@ class EventRecord(BaseModel):
 
 class EventSelection(BaseModel):
     query: EventQuery
+    scope: KscScope
     total: Annotated[int, Field(description="Record count reported by KSC for this query")]
     offset: int
     limit: int
@@ -160,6 +164,7 @@ async def search_event_page(
     items = [EventRecord.from_ksc(row) for row in page.items]
     return EventPage(
         query=query,
+        scope=inventory.scope,
         total=page.total,
         offset=page.offset,
         limit=limit,

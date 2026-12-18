@@ -22,6 +22,8 @@ def write_selection(sheet: Worksheet, report: EventPage, title: Format) -> None:
         ("Начало периода (UTC)", query.start_time.isoformat().replace("+00:00", "Z")),
         ("Конец периода (UTC, не включительно)", query.end_time.isoformat().replace("+00:00", "Z")),
         ("Область", " и ".join(scope) or "Доступная область KSC"),
+        ("Сервер KSC", report.scope.server_url),
+        ("Виртуальный сервер", report.scope.virtual_server or "Не задан"),
         ("ID хоста", query.host_id),
         ("ID группы", query.group_id),
         ("Тип события", query.event_type),

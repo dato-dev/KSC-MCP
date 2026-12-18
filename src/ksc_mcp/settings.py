@@ -3,12 +3,17 @@ from base64 import b64encode
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import AnyHttpUrl, Field, SecretStr, model_validator
+from pydantic import AnyHttpUrl, BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 def base64_utf8(value: str) -> str:
     return b64encode(value.encode()).decode("ascii")
+
+
+class KscScope(BaseModel):
+    server_url: str
+    virtual_server: str | None
 
 
 class Settings(BaseSettings):

@@ -1,11 +1,21 @@
+import json
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from loguru import logger
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError, model_validator
 
 from .events import EventQuery
-from .inventory import FIND_LIFETIME, HostIdentity, Inventory, Page, take_page, text_filter
+from .inventory import (
+    FIND_LIFETIME,
+    HostIdentity,
+    Inventory,
+    Page,
+    normalize,
+    take_page,
+    text_filter,
+)
+from .settings import KscScope
 from .time_period import UtcPeriod
 from .wire import JsonObject, KscError
 
@@ -23,6 +33,18 @@ INCIDENT_CHUNK_SIZE = 200
 MAX_INCIDENT_EXPORT_SIZE = 10_000
 INCIDENT_TIMELINE_RADIUS = timedelta(hours=1)
 MAX_INCIDENT_BODY_CHARS = 16_000
+MAX_APPLICATION_CONTEXT_CHARS = 16_000
+RESTRICTED_PARAMETER_NAMES = (
+    "password",
+    "passwd",
+    "token",
+    "secret",
+    "credential",
+    "authorization",
+    "privatekey",
+    "binary",
+    "blob",
+)
 INCIDENT_ORDER = (
     ("KLINCDT_IS_HANDLED", True),
     ("KLINCDT_SEVERITY", False),
@@ -46,6 +68,8 @@ INCIDENT_CARD_FIELDS = (*INCIDENT_FIELDS, "KLINCDT_BODY", "GNRL_EXTRA_PARAMS")
 
 
 class IncidentQuery(UtcPeriod):
+    start_time: Annotated[AwareDatetime, Field(description="Inclusive creation time in UTC")]
+    end_time: Annotated[AwareDatetime, Field(description="Exclusive creation time in UTC")]
     severity: IncidentSeverity | None = None
     handled: Annotated[bool, Field(strict=True)] | None = None
     host_id: Annotated[str, Field(min_length=1, max_length=256, strict=True)] | None = None
@@ -113,6 +137,7 @@ class IncidentRecord(BaseModel):
 
 class IncidentSelection(BaseModel):
     query: IncidentQuery
+    scope: KscScope
     total: Annotated[int, Field(description="Record count reported by KSC for this query")]
     offset: int
     limit: int
@@ -146,9 +171,12 @@ class IncidentCard(BaseModel):
     incident: IncidentRecord
     body: str | None
     body_truncated: bool
-    source_product: str | None
+    source_product: Annotated[
+        str | None, Field(description="Product name reported by the application, if supplied")
+    ]
     source_product_attribute: str | None
-    application_parameter_names: list[str] | None
+    application_context: JsonObject | None
+    application_context_omitted_fields: list[str]
     host: HostIdentity | None
     managed_products: list[JsonObject] | None
     event_context: IncidentEventContext
@@ -157,6 +185,7 @@ class IncidentCard(BaseModel):
 
 class IncidentCardResult(BaseModel):
     incident_id: int
+    scope: KscScope
     status: Literal["found", "not_found"]
     card: IncidentCard | None = None
 
@@ -193,6 +222,7 @@ async def list_incident_page(
     items = [IncidentRecord.from_ksc(row) for row in page.items]
     return IncidentPage(
         query=query,
+        scope=inventory.scope,
         total=page.total,
         offset=page.offset,
         limit=limit,
@@ -249,6 +279,40 @@ def incident_event_context(
     return IncidentEventContext(incident_id=incident.incident_id, timeline_query=query)
 
 
+def restricted_application_parameter(name: str, value: Any) -> bool:
+    normalized_name = normalize(name)
+    if any(marker in normalized_name for marker in RESTRICTED_PARAMETER_NAMES):
+        return True
+    if isinstance(value, dict):
+        return any(restricted_application_parameter(key, field) for key, field in value.items())
+    if isinstance(value, list):
+        return any(restricted_application_parameter("", item) for item in value)
+    return False
+
+
+def read_application_context(extra: Any) -> tuple[JsonObject | None, list[str]]:
+    if not isinstance(extra, dict):
+        return None, []
+    context: JsonObject = {}
+    omitted = []
+    remaining = MAX_APPLICATION_CONTEXT_CHARS
+    for key, value in sorted(extra.items()):
+        if restricted_application_parameter(key, value):
+            omitted.append(key)
+            continue
+        try:
+            size = len(json.dumps({key: value}, ensure_ascii=False, allow_nan=False))
+        except ValueError:
+            omitted.append(key)
+            continue
+        if size > remaining:
+            omitted.append(key)
+            continue
+        context[key] = value
+        remaining -= size
+    return context, omitted
+
+
 async def build_incident_card(
     inventory: Inventory, incident_id: int, period: UtcPeriod | None
 ) -> IncidentCardResult:
@@ -256,7 +320,9 @@ async def build_incident_card(
         inventory, f"(KLINCDT_ID={incident_id})", INCIDENT_CARD_FIELDS, 0, 1
     )
     if page.total == 0:
-        return IncidentCardResult(incident_id=incident_id, status="not_found")
+        return IncidentCardResult(
+            incident_id=incident_id, scope=inventory.scope, status="not_found"
+        )
     if page.total != 1:
         raise KscError("Incident ID matched more than one record")
     row = page.items[0]
@@ -271,13 +337,14 @@ async def build_incident_card(
         unavailable.append("body")
     body_truncated = body is not None and len(body) > MAX_INCIDENT_BODY_CHARS
 
-    extra = row.get("GNRL_EXTRA_PARAMS")
-    parameter_names = sorted(extra) if isinstance(extra, dict) else None
-    if parameter_names is None:
+    application_context, omitted_fields = read_application_context(row.get("GNRL_EXTRA_PARAMS"))
+    if application_context is None:
         unavailable.append("application_context")
+    elif omitted_fields:
+        unavailable.append("application_context_partial")
     # KSC's generic incident schema has no product field. Preserve provenance only if
     # the application explicitly supplied a product name in its additional parameters.
-    source_product = extra.get("product_name") if isinstance(extra, dict) else None
+    source_product = application_context.get("product_name") if application_context else None
     if not isinstance(source_product, str) or not source_product.strip():
         source_product = None
         unavailable.append("source_product")
@@ -311,6 +378,7 @@ async def build_incident_card(
 
     return IncidentCardResult(
         incident_id=incident_id,
+        scope=inventory.scope,
         status="found",
         card=IncidentCard(
             incident=incident,
@@ -318,7 +386,8 @@ async def build_incident_card(
             body_truncated=body_truncated,
             source_product=source_product,
             source_product_attribute="GNRL_EXTRA_PARAMS.product_name" if source_product else None,
-            application_parameter_names=parameter_names,
+            application_context=application_context,
+            application_context_omitted_fields=omitted_fields,
             host=host,
             managed_products=managed_products,
             event_context=event_context,
