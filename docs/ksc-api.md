@@ -21,7 +21,7 @@ HTTP, и по `PxgError`. [Протокол и примеры JSON](https://supp
 ## Интерпретация данных
 
 - Для Мультифактора можно искать конкретный компонент, например `MULTIFACTOR Logon`.
-  Для RT EDR поиск проверяет варианты написания RT EDR и Solar EDR. Сопоставьте
+  Для RT EDR поиск проверяет варианты написания RT EDR, RT Protect EDR и Solar EDR. Сопоставьте
   название и издателя с записью в вашем реестре ПО. Источник версии — последняя
   инвентаризация конкретного хоста. [MULTIFACTOR Logon](https://multifactor.ru/docs/windows-logon-2fa/), [Solar EDR](https://rt-solar.ru/services/edr/documentation/)
 - Пустые результаты по ПО, оборудованию и уязвимостям требуют сверки с датой

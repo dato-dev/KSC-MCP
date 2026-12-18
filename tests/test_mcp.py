@@ -649,6 +649,7 @@ async def test_group_software_report_counts_all_hosts_and_keeps_inventory_states
         "b": [
             app,
             {"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"},
+            {"DisplayName": "Агент RT Protect EDR", "DisplayVersion": "3.4.5-test"},
             {
                 "DisplayName": "Multi-Factor Authentication Server",
                 "DisplayVersion": "8.0",
@@ -737,6 +738,12 @@ async def test_group_software_report_counts_all_hosts_and_keeps_inventory_states
             "host_count": 2,
         },
         {"product": "rt_edr", "component": "Solar EDR Agent", "version": "2.1", "host_count": 1},
+        {
+            "product": "rt_edr",
+            "component": "Агент RT Protect EDR",
+            "version": "3.4.5-test",
+            "host_count": 1,
+        },
     ]
     assert report["hosts"][0]["products"]["rt_edr"]["status"] == "not_found"
     assert len(report["hosts"][0]["products"]["multifactor"]["matches"]) == 3
@@ -901,7 +908,7 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
                             {
                                 "type": "params",
                                 "value": {
-                                    "DisplayName": "Solar EDR Agent",
+                                    "DisplayName": "Агент RT Protect EDR",
                                     "DisplayVersion": "2.1",
                                 },
                             },
@@ -961,6 +968,9 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
     assert card["group"]["grp_full_name"] == "Managed/Servers"
     assert card["managed_products"][0]["ConnProdVersion"] == "15.0.0.12912"
     assert card["third_party_software_versions"]["multifactor"][0]["DisplayVersion"] == "1.5.1"
+    assert (
+        card["third_party_software_versions"]["rt_edr"][0]["DisplayName"] == "Агент RT Protect EDR"
+    )
     assert card["third_party_software_versions"]["rt_edr"][0]["DisplayVersion"] == "2.1"
     assert card["effective_policies"][0]["KLPOL_INHERITED"]
     assert card["active_policy_profiles"]["items"][0]["KLSSPOL_PRF_NAME"] == "Server profile"
@@ -1225,7 +1235,25 @@ async def test_vulnerability_view_releases_iterator_when_ksc_returns_an_error() 
 
 
 @pytest.mark.anyio
-async def test_third_party_versions_use_host_inventory() -> None:
+@pytest.mark.parametrize(
+    ("query", "expected_names"),
+    [
+        ("RT EDR", ["Solar EDR Agent", "Агент RT Protect EDR"]),
+        ("rt_edr", ["Solar EDR Agent", "Агент RT Protect EDR"]),
+        ("RT Protect EDR", ["Агент RT Protect EDR"]),
+        ("Агент RT Protect EDR", ["Агент RT Protect EDR"]),
+    ],
+)
+async def test_third_party_versions_use_host_inventory(
+    query: str, expected_names: list[str]
+) -> None:
+    applications = [
+        {"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"},
+        {"DisplayName": "Агент RT Protect EDR", "DisplayVersion": "3.4.5-test"},
+        {"DisplayName": "Smart EDR", "DisplayVersion": "1.0"},
+        {"DisplayName": "RT Protect Other", "DisplayVersion": "1.0"},
+    ]
+
     def backend(request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
         if method == "Session.StartSession":
@@ -1239,12 +1267,9 @@ async def test_third_party_versions_use_host_inventory() -> None:
                         "KLEVP_EA_PARAM_1": [
                             {
                                 "type": "params",
-                                "value": {
-                                    "DisplayName": "Solar EDR Agent",
-                                    "DisplayVersion": "2.1",
-                                    "UninstallString": "private path",
-                                },
+                                "value": {**app, "UninstallString": "private path"},
                             }
+                            for app in applications
                         ]
                     }
                 },
@@ -1257,11 +1282,11 @@ async def test_third_party_versions_use_host_inventory() -> None:
             "tools/call",
             {
                 "name": "list_host_software",
-                "arguments": {"host_id": "host1", "query": "RT EDR"},
+                "arguments": {"host_id": "host1", "query": query},
             },
         )
     assert result["structuredContent"]["items"] == [
-        {"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"},
+        app for app in applications if app["DisplayName"] in expected_names
     ]
 
 

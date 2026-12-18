@@ -289,7 +289,13 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
     async def list_host_software(
         host_id: EntityId, query: Search | None = None, offset: Offset = 0, limit: Limit = 25
     ) -> Page:
-        """List inventoried app versions. Search by name, e.g. Multifactor or RT EDR."""
+        """Read installed applications and their DisplayVersion from the KSC software registry.
+
+        Resolve the computer with search_hosts and pass its internal host_id. When the user
+        names a specific application, search for its name (e.g. "Агент RT Protect EDR").
+        Family queries like RT EDR also match RT Protect EDR and Solar EDR. Report the
+        recorded DisplayVersion, or say it is unavailable if KSC omitted it.
+        """
         async with inventory("list_host_software") as ksc:
             return await ksc.software(host_id, query, offset, limit)
 

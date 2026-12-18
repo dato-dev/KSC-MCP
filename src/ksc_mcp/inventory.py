@@ -69,7 +69,10 @@ MULTIFACTOR_NAMES = ("multifactor", "мультифактор")
 RT_EDR_NAMES = ("rtedr", "solaredr", "ртедр", "ртedr")
 SOFTWARE_FAMILIES = {
     MULTIFACTOR_NAMES: re.compile(r"(?<![^\W_])(?:multifactor|мультифактор)", re.IGNORECASE),
-    RT_EDR_NAMES: re.compile(r"(?<![^\W_])(?:rt|solar|рт)[\W_]*(?:edr|едр)", re.IGNORECASE),
+    RT_EDR_NAMES: re.compile(
+        r"(?<![^\W_])(?:(?:rt|рт)(?:[\W_]*protect)?|solar)[\W_]*(?:edr|едр)",
+        re.IGNORECASE,
+    ),
 }
 
 
