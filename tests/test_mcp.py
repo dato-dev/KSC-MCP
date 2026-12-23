@@ -117,7 +117,7 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 33
+        assert len(tools) == 35
         assert {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]} == {
             "export_detections",
             "export_events",
@@ -127,6 +127,7 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
             "export_group_vulnerabilities",
             "export_group_patch_status",
             "export_group_task_status",
+            "export_access_roles",
         }
         search = next(tool for tool in tools if tool["name"] == "search_hosts")
         assert search["inputSchema"]["properties"]["limit"]["maximum"] == 100
@@ -3642,3 +3643,205 @@ async def test_task_status_releases_cursor_after_range_error() -> None:
             {"name": "report_group_task_status", "arguments": {"task_id": "42"}},
         )
     assert result["isError"] and released == ["task"]
+
+
+def access_roles_backend(
+    methods: list[str],
+    *,
+    assignment_error: bool = False,
+) -> Callable[[httpx.Request], httpx.Response]:
+    roles = [
+        {
+            "KLHST_ACL_ROLE_ID": 1,
+            "KLHST_ACL_ROLE_DN": "Example auditor",
+            "KLHST_ACL_ROLE_BUILT_IN": True,
+            "KLHST_ACL_ROLE_INHERITED": False,
+        },
+        {
+            "KLHST_ACL_ROLE_ID": 2,
+            "KLHST_ACL_ROLE_DN": "Example operator",
+            "KLHST_ACL_ROLE_INHERITED": True,
+        },
+        {"KLHST_ACL_ROLE_ID": 3, "KLHST_ACL_ROLE_DN": "=Literal"},
+    ]
+
+    def permission(area: str, mask: int) -> dict[str, Any]:
+        return {
+            "type": "params",
+            "value": {"data": {area: {"operation_mask": mask, "product": "test", "version": "1"}}},
+        }
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        data = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "session"}
+            case "HstAccessControl.FindRoles":
+                assert set(data["pFieldsToReturn"]) == {
+                    "KLHST_ACL_ROLE_ID",
+                    "KLHST_ACL_ROLE_DN",
+                    "KLHST_ACL_ROLE_BUILT_IN",
+                    "KLHST_ACL_ROLE_INHERITED",
+                }
+                body = {"PxgRetVal": 4, "strAccessor": "roles"}
+            case "ChunkAccessor.GetItemsChunk":
+                rows = [roles[0], roles[0], roles[1], roles[2]]
+                body = {"pChunk": {"KLCSP_ITERATOR_ARRAY": rows}}
+            case "HstAccessControl.GetRole":
+                assert data["pFieldsToReturn"] == ["KLHST_ACL_ROLE_READ_ONLY", "role_products"]
+                if data["nId"] == 3:
+                    return httpx.Response(403)
+                products = {
+                    "test": {
+                        "1": {
+                            "role_perm_allowed": [
+                                permission("AREA_REPORTS", 1),
+                                permission("AREA_REPORTS", 1),
+                            ],
+                            "role_perm_denied": [permission("AREA_REPORTS", 2)]
+                            if data["nId"] == 1
+                            else [],
+                        }
+                    }
+                }
+                body = {
+                    "PxgRetVal": {
+                        "KLHST_ACL_ROLE_READ_ONLY": True,
+                        "role_products": products,
+                        "private": "private-value",
+                    }
+                }
+            case "SrvView.ResetIterator":
+                assert data["wstrViewName"] == "AdmGroupsAclRolesSrvViewName"
+                assert data["wstrFilter"] == "(nGroupId=7)"
+                assert set(data["vecFieldsToReturn"]) == {"nRoleId", "nGroupId"}
+                body = {"wstrIteratorId": "acl"}
+            case "SrvView.GetRecordCount":
+                body = {"PxgRetVal": 4}
+            case "SrvView.GetRecordRange":
+                if assignment_error:
+                    return httpx.Response(403)
+                rows = [
+                    {"nRoleId": 1, "nGroupId": 7, "wstrTrusteeDisplayName": "private-user"},
+                    {"nRoleId": 1, "nGroupId": 7},
+                    {"nRoleId": 2, "nGroupId": 7},
+                    {"nRoleId": 99, "nGroupId": 7},
+                ]
+                body = {"pRecords": {"KLCSP_ITERATOR_ARRAY": rows}}
+            case "ChunkAccessor.Release" | "SrvView.ReleaseIterator" | "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(method)
+        return httpx.Response(200, json=body)
+
+    return backend
+
+
+@pytest.mark.anyio
+async def test_access_review_aggregates_visible_roles_and_group_assignments() -> None:
+    methods = []
+    async with mcp_client(access_roles_backend(methods)) as client:
+        for offset in (0, 1):
+            result = await rpc(
+                client,
+                "tools/call",
+                {
+                    "name": "report_access_roles",
+                    "arguments": {"group_id": 7, "offset": offset, "limit": 1},
+                },
+            )
+            report = result["structuredContent"]
+            assert report["summary"]["total_roles"] == 3
+            assert report["summary"]["definition_errors"] == 1
+            assert report["summary"]["inherited_roles"] == 1
+            assert report["assignments"]["visible_rows"] == 4
+            assert report["assignments"]["unmatched_role_rows"] == 1
+            assert report["areas"] == [
+                {"area": "AREA_REPORTS", "roles_with_allow": 2, "roles_with_deny": 1}
+            ]
+            assert report["items"][0]["assignment_rows"] == 2 - offset
+            assert report["items"][0]["allowed_areas"] == 1
+            assert "private" not in str(report)
+        result = await rpc(
+            client, "tools/call", {"name": "export_access_roles", "arguments": {"group_id": 7}}
+        )
+        export = result["structuredContent"]
+        response = await client.get(export["download_url"])
+    assert (
+        methods.count("ChunkAccessor.Release") == 3
+        and methods.count("SrvView.ReleaseIterator") == 3
+    )
+    assert response.status_code == 200
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert len(list(book["Роли"].values)) == 4
+        summary = dict(book["Сводка"].values)
+        assert summary["Ролей"] == 3 and summary["Строк назначений"] == 4
+        assert "private" not in str(list(book["Роли"].values))
+    finally:
+        book.close()
+
+
+@pytest.mark.anyio
+async def test_access_review_retains_catalog_when_assignments_fail() -> None:
+    methods = []
+    async with mcp_client(access_roles_backend(methods, assignment_error=True)) as client:
+        result = await rpc(
+            client, "tools/call", {"name": "report_access_roles", "arguments": {"group_id": 7}}
+        )
+        report = result["structuredContent"]
+        assert report["assignments"]["status"] == "error"
+        assert report["assignments"]["visible_rows"] is None
+        assert report["summary"]["total_roles"] == 3
+        assert all(item["assignment_rows"] is None for item in report["items"])
+        assert report["items"][2]["definition_status"] == "error"
+        assert report["items"][2]["allowed_areas"] is None
+        assert "SrvView.ReleaseIterator" in methods
+        methods.clear()
+        result = await rpc(client, "tools/call", {"name": "report_access_roles", "arguments": {}})
+        assert result["structuredContent"]["assignments"]["status"] == "not_requested"
+        assert "SrvView.ResetIterator" not in methods
+
+
+@pytest.mark.anyio
+async def test_access_review_exposes_partial_definitions_and_missing_role_metadata() -> None:
+    normal = access_roles_backend([])
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        data = json.loads(request.content)
+        if method == "HstAccessControl.GetRole" and data["nId"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "PxgRetVal": {
+                        "role_products": {
+                            "test": {
+                                "1": {
+                                    "role_perm_allowed": [
+                                        {"data": {"AREA_REPORTS": {"operation_mask": 1}}},
+                                        {"data": {"AREA_OTHER": {"operation_mask": "invalid"}}},
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        if method == "HstAccessControl.GetRole" and data["nId"] == 2:
+            return httpx.Response(200, json={"PxgRetVal": {}})
+        return normal(request)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(client, "tools/call", {"name": "report_access_roles", "arguments": {}})
+    report = result["structuredContent"]
+    assert report["summary"]["definitions_partial"] == 1
+    assert report["summary"]["definitions_unavailable"] == 1
+    assert report["summary"]["definition_errors"] == 1
+    assert report["areas"] == [
+        {"area": "AREA_REPORTS", "roles_with_allow": 1, "roles_with_deny": 0}
+    ]
+    assert report["items"][0]["definition_status"] == "partial"
+    assert report["items"][1]["allowed_areas"] is None

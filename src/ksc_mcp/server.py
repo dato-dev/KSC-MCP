@@ -17,6 +17,8 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.datastructures import URL
 
+from .access_roles import AccessRoleReport, review_roles
+from .access_workbook import build_access_workbook
 from .detection_workbook import build_detection_workbook
 from .detections import (
     DEFAULT_DETECTION_PAGE_SIZE,
@@ -93,6 +95,12 @@ Offset = Annotated[int, Field(ge=0, le=2_147_483_647, strict=True)]
 Limit = Annotated[int, Field(ge=1, le=100, strict=True)]
 EventExportLimit = Annotated[int, Field(ge=1, le=MAX_EVENT_EXPORT_SIZE, strict=True)]
 IncidentExportLimit = Annotated[int, Field(ge=1, le=MAX_INCIDENT_EXPORT_SIZE, strict=True)]
+
+
+class AccessRoleExport(BaseModel):
+    download_url: str
+    expires_in_seconds: int
+    report: AccessRoleReport
 
 
 class SoftwareReportExport(BaseModel):
@@ -212,6 +220,39 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         content = await to_thread.run_sync(builder, report)
         token = exports.save(filename, content)
         return urljoin(str(base_url), f"{EXPORT_PATH.lstrip('/')}/{token}")
+
+    @mcp.tool(annotations=read_only)
+    async def report_access_roles(
+        group_id: GroupId | None = None,
+        offset: Offset = 0,
+        limit: Limit = 25,
+    ) -> AccessRoleReport:
+        """Review role-definition metadata and aggregate group assignment rows for audits.
+
+        Specify one direct administration group for aggregate assignment counts.
+        The report describes visible definitions and assignment rows.
+        """
+        async with inventory("report_access_roles") as ksc:
+            report = await review_roles(ksc, group_id)
+            return report.page(offset, limit)
+
+    @mcp.tool(annotations=create_export)
+    async def export_access_roles(
+        ctx: Context,
+        group_id: GroupId | None = None,
+    ) -> AccessRoleExport:
+        """Export aggregate role and permission-area audit data to Excel from one scan."""
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_access_roles"), export_slots:
+            async with client.session() as session:
+                report = await review_roles(Inventory(session), group_id)
+            return AccessRoleExport(
+                download_url=await download_url(
+                    base_url, "ksc-access-roles.xlsx", build_access_workbook, report
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+                report=report.page(0, 25),
+            )
 
     @mcp.tool(annotations=read_only)
     async def get_ksc_server_info() -> JsonObject:
