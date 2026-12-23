@@ -40,6 +40,7 @@ from .incidents import (
 )
 from .inventory import ExecutablePage, Inventory, Page, SoftwarePage
 from .logging import configure_logging, elapsed_ms
+from .patch_report import PatchReport, build_patch_workbook, group_patch_status
 from .protection_report import (
     DEFAULT_PROTECTION_PAGE_SIZE,
     DEFAULT_STALE_AFTER_HOURS,
@@ -65,10 +66,20 @@ from .software_report import (
     group_software_report,
 )
 from .software_workbook import build_software_workbook
+from .task_status import (
+    TaskHistory,
+    TaskId,
+    TaskReport,
+    TaskState,
+    build_task_workbook,
+    report_task,
+    task_history,
+)
 from .time_period import UtcPeriod
 from .vulnerability_report import PAGE_SIZE as VULNERABILITY_PAGE_SIZE
 from .vulnerability_report import (
     GroupVulnerabilities,
+    PatchFilters,
     VulnerabilityFilters,
     group_vulnerabilities,
 )
@@ -88,6 +99,18 @@ class SoftwareReportExport(BaseModel):
     download_url: str
     expires_in_seconds: int
     report: GroupSoftwareReport
+
+
+class TaskReportExport(BaseModel):
+    download_url: str
+    expires_in_seconds: int
+    report: TaskReport
+
+
+class PatchReportExport(BaseModel):
+    download_url: str
+    expires_in_seconds: int
+    report: PatchReport
 
 
 class VulnerabilityReportExport(BaseModel):
@@ -288,6 +311,69 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
             return await ksc.group_tasks(group_id, offset, limit)
 
     @mcp.tool(annotations=read_only)
+    async def report_group_task_status(
+        task_id: TaskId,
+        group_id: GroupId | None = None,
+        include_subgroups: bool = True,
+        host_id: EntityId | None = None,
+        state: TaskState | None = None,
+        offset: Offset = 0,
+        limit: Limit = 25,
+    ) -> TaskReport:
+        """Review the per-host state of a task ID from list_group_tasks."""
+        async with inventory("report_group_task_status") as ksc:
+            report = await report_task(
+                ksc,
+                task_id,
+                group_id=group_id,
+                include_subgroups=include_subgroups,
+                host_id=host_id,
+                state=state,
+            )
+            return report.page(offset, limit)
+
+    @mcp.tool(annotations=create_export)
+    async def export_group_task_status(
+        task_id: TaskId,
+        ctx: Context,
+        group_id: GroupId | None = None,
+        include_subgroups: bool = True,
+        host_id: EntityId | None = None,
+        state: TaskState | None = None,
+    ) -> TaskReportExport:
+        """Export the same filtered task status and host detail to Excel."""
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_group_task_status"), export_slots:
+            async with client.session() as session:
+                report = await report_task(
+                    Inventory(session),
+                    task_id,
+                    group_id=group_id,
+                    include_subgroups=include_subgroups,
+                    host_id=host_id,
+                    state=state,
+                )
+            return TaskReportExport(
+                download_url=await download_url(
+                    base_url, f"ksc-task-{task_id}.xlsx", build_task_workbook, report
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+                report=report.page(0, 25),
+            )
+
+    @mcp.tool(annotations=read_only)
+    async def get_task_host_history(
+        task_id: TaskId,
+        host_id: EntityId,
+        period: UtcPeriod,
+        offset: Offset = 0,
+        limit: Limit = 25,
+    ) -> TaskHistory:
+        """Read task state change events for one host during an explicit UTC period."""
+        async with inventory("get_task_host_history") as ksc:
+            return await task_history(ksc, task_id, host_id, period, offset, limit)
+
+    @mcp.tool(annotations=read_only)
     async def list_host_vulnerabilities(
         host_id: EntityId, include_history: bool = False, offset: Offset = 0, limit: Limit = 25
     ) -> Page:
@@ -346,6 +432,43 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
                 ),
                 expires_in_seconds=EXPORT_TTL_SECONDS,
                 report=report.page(0, VULNERABILITY_PAGE_SIZE),
+            )
+
+    @mcp.tool(annotations=read_only)
+    async def report_group_patch_status(
+        group_id: GroupId,
+        include_subgroups: bool = True,
+        filters: PatchFilters | None = None,
+        offset: Offset = 0,
+        limit: Limit = 25,
+    ) -> PatchReport:
+        """Review software update installation evidence for findings in an administration group."""
+        async with inventory("report_group_patch_status") as ksc:
+            report = await group_patch_status(
+                ksc, group_id, include_subgroups, filters or PatchFilters()
+            )
+            return report.page(offset, limit)
+
+    @mcp.tool(annotations=create_export)
+    async def export_group_patch_status(
+        group_id: GroupId,
+        ctx: Context,
+        include_subgroups: bool = True,
+        filters: PatchFilters | None = None,
+    ) -> PatchReportExport:
+        """Export the same filtered patch installation evidence and summary to Excel."""
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_group_patch_status"), export_slots:
+            async with client.session() as session:
+                report = await group_patch_status(
+                    Inventory(session), group_id, include_subgroups, filters or PatchFilters()
+                )
+            return PatchReportExport(
+                download_url=await download_url(
+                    base_url, f"ksc-patches-{group_id}.xlsx", build_patch_workbook, report
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+                report=report.page(0, 25),
             )
 
     @mcp.tool(annotations=read_only)

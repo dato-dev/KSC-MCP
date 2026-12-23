@@ -117,7 +117,7 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
         )
         assert initialized["serverInfo"]["name"] == "Kaspersky Security Center"
         tools = (await rpc(client, "tools/list", {}))["tools"]
-        assert len(tools) == 28
+        assert len(tools) == 33
         assert {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]} == {
             "export_detections",
             "export_events",
@@ -125,6 +125,8 @@ async def test_mcp_auth_initialize_and_tool_discovery() -> None:
             "export_group_software_versions",
             "export_group_protection",
             "export_group_vulnerabilities",
+            "export_group_patch_status",
+            "export_group_task_status",
         }
         search = next(tool for tool in tools if tool["name"] == "search_hosts")
         assert search["inputSchema"]["properties"]["limit"]["maximum"] == 100
@@ -3398,3 +3400,231 @@ async def test_export_group_vulnerabilities_keeps_oversized_patch_lists(
         assert len(ids) == 6000 and ids[0] == "1" and ids[-1] == "6000"
     finally:
         book.close()
+
+
+@pytest.mark.anyio
+async def test_patch_status_report_and_export_use_documented_evidence(
+    vulnerability_rows: list[dict[str, Any]],
+) -> None:
+    base = vulnerability_rows[0]
+    rows = [
+        {
+            **base,
+            "nVulnHstPatchId": i,
+            "nPatchDbId": i,
+            "nVulnHstPatchInstallState": code,
+            "tmVulnHstPatchTimestamp": "2026-12-01T10:00:00Z",
+        }
+        for i, code in enumerate((3, 4, 5, 6, 7, 0), 1)
+    ]
+    rows += [rows[0], {**vulnerability_rows[-1], "nPatchDbId": None}]
+    async with mcp_client(vulnerability_backend(rows, [])) as client:
+        args = {"group_id": 7}
+        result = await rpc(
+            client, "tools/call", {"name": "report_group_patch_status", "arguments": args}
+        )
+        report = result["structuredContent"]
+        assert report["summary"]["by_installation_state"] == {
+            "assigned": 1,
+            "installing": 1,
+            "installed": 1,
+            "failed": 1,
+            "reboot_required": 1,
+            "unknown": 1,
+            "missing_link": 1,
+        }
+        assert report["summary"]["findings"] == 2
+        assert report["items"][0]["fix_assigned"] is True
+        assert report["items"][0]["patches"][0]["observed_at"] == "2026-12-01T10:00:00Z"
+        filtered = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "export_group_patch_status",
+                "arguments": {**args, "filters": {"installation_state": "failed"}},
+            },
+        )
+        export = filtered["structuredContent"]
+        assert export["report"]["summary"]["findings"] == 1
+        response = await client.get(export["download_url"])
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert len(list(book["Исправления"].values)) == 2
+        assert dict(book["Сводка"].values)["failed"] == 1
+    finally:
+        book.close()
+
+
+@pytest.mark.anyio
+async def test_group_task_status_and_export() -> None:
+    released = []
+    statuses = [
+        {"hostname": "a", "hostdn": "alpha", "state_code": 2, "completed_percent": 41},
+        {"hostname": "b", "hostdn": "beta", "state_code": 4, "finish_time": "2026-12-01T10:00:00Z"},
+        {"hostname": "c", "hostdn": "gamma", "state_code": 16, "state_descr": "Example failure"},
+        {"hostname": "d", "state_code": 99},
+    ]
+    normal = vulnerability_backend([], [])
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        data = json.loads(request.content)
+        match method:
+            case "Tasks.GetTaskGroup":
+                assert data["strTaskId"] == "42"
+                body = {"PxgRetVal": 7}
+            case "Tasks.ResetHostIteratorForTaskStatusEx":
+                assert data["strTask"] == "42"
+                assert "state_descr" in data["pFields2Return"]
+                body = {"strHostIteratorId": "task-status"}
+            case "Tasks.GetHostStatusRecordsCount":
+                body = {"PxgRetVal": len(statuses)}
+            case "Tasks.GetHostStatusRecordRange":
+                rows = statuses[data["nStart"] : data["nEnd"] + 1]
+                body = {"PxgRetVal": len(rows), "pParHostStatus": {"statuses": rows}}
+            case "Tasks.ReleaseHostStatusIterator":
+                released.append(data["strHostIteratorId"])
+                body = {}
+            case _:
+                return normal(request)
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        base = {"task_id": "42"}
+        result = await rpc(
+            client, "tools/call", {"name": "report_group_task_status", "arguments": base}
+        )
+        report = result["structuredContent"]
+        assert report["task_group_id"] == 7
+        assert report["summary"] == {"running": 1, "succeeded": 1, "failed": 1, "unknown": 1}
+        assert report["items"][0]["progress_percent"] == 41
+        result = await rpc(
+            client,
+            "tools/call",
+            {"name": "report_group_task_status", "arguments": {**base, "host_id": "missing"}},
+        )
+        assert result["structuredContent"]["items"][0]["state"] == "no_data"
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "export_group_task_status",
+                "arguments": {**base, "group_id": 7, "state": "failed"},
+            },
+        )
+        export = result["structuredContent"]
+        assert export["report"]["total"] == 1
+        response = await client.get(export["download_url"])
+    assert released == ["task-status"] * 3
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert len(list(book["Хосты"].values)) == 2
+        assert dict(book["Сводка"].values)["failed"] == 1
+    finally:
+        book.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_task_history_releases_cursor_for_success_and_error(fail: bool) -> None:
+    released = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        data = json.loads(request.content)
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "session"}
+            case "Tasks.GetTaskGroup":
+                body = {"PxgRetVal": 7}
+            case "Tasks.GetTaskHistory":
+                assert data["strTask"] == "42" and data["strHostName"] == "a"
+                assert data["pFilter"]["EVP_INCL_TASK_STATES"]
+                assert "2026-12-01 00:00:00" in data["pFilter"]["KLEVP_RFC2254_FILTER"]
+                body = {"strIteratorId": "history"}
+            case "EventProcessing.GetRecordCount":
+                body = {"PxgRetVal": 2}
+            case "EventProcessing.GetRecordRange":
+                assert data["nStart"] == data["nEnd"] == 0
+                if fail:
+                    return httpx.Response(403)
+                body = {
+                    "pParamsEvents": {
+                        "KLEVP_EVENT_RANGE_ARRAY": [
+                            {
+                                "hostname": "a",
+                                "event_db_id": {"type": "long", "value": 9007199254740993},
+                                "rise_time": "2026-12-01T10:00:00Z",
+                                "task_new_state": 2,
+                            },
+                        ]
+                    }
+                }
+            case "EventProcessing.ReleaseIterator":
+                released.append(data["strIteratorId"])
+                body = {}
+            case "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(method)
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "get_task_host_history",
+                "arguments": {
+                    "task_id": "42",
+                    "host_id": "a",
+                    "limit": 1,
+                    "period": {
+                        "start_time": "2026-12-01T00:00:00Z",
+                        "end_time": "2026-12-02T00:00:00Z",
+                    },
+                },
+            },
+        )
+    assert released == ["history"]
+    if fail:
+        assert result["isError"]
+    else:
+        page = result["structuredContent"]
+        assert page["next_offset"] == 1 and page["total"] == 2
+        assert page["items"][0]["event_db_id"] == "9007199254740993"
+
+
+@pytest.mark.anyio
+async def test_task_status_releases_cursor_after_range_error() -> None:
+    released = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        match method:
+            case "Session.StartSession":
+                body = {"PxgRetVal": "session"}
+            case "Tasks.GetTaskGroup":
+                body = {"PxgRetVal": 7}
+            case "Tasks.ResetHostIteratorForTaskStatusEx":
+                body = {"strHostIteratorId": "task"}
+            case "Tasks.GetHostStatusRecordsCount":
+                body = {"PxgRetVal": 1}
+            case "Tasks.GetHostStatusRecordRange":
+                return httpx.Response(403)
+            case "Tasks.ReleaseHostStatusIterator":
+                released.append(json.loads(request.content)["strHostIteratorId"])
+                body = {}
+            case "Session.EndSession":
+                body = {}
+            case _:
+                pytest.fail(method)
+        return httpx.Response(200, json=body)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client,
+            "tools/call",
+            {"name": "report_group_task_status", "arguments": {"task_id": "42"}},
+        )
+    assert result["isError"] and released == ["task"]
