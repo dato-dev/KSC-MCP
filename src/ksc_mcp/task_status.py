@@ -1,16 +1,23 @@
 from collections import Counter
 from datetime import UTC, datetime
-from io import BytesIO
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
-from xlsxwriter import Workbook
 
 from .inventory import HOST_ID, Inventory, next_page_offset, order_by
 from .settings import KscScope
 from .time_period import UtcPeriod
-from .wire import JsonObject, KscError, KscSession, as_count, as_id, as_object, as_rows
-from .workbook import workbook_formats, write_row
+from .wire import (
+    JsonObject,
+    KscError,
+    KscSession,
+    as_count,
+    as_id,
+    as_object,
+    as_rows,
+    optional_integer,
+    optional_text,
+)
 
 TaskId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$")]
 TaskState = Literal[
@@ -50,6 +57,9 @@ HISTORY_FIELDS = (
     "hostname",
     "hostdn",
     "event_type",
+    "product_name",
+    "product_displ_version",
+    "KLVSRV_ID",
     "task_old_state",
     "task_new_state",
     "rise_time",
@@ -59,14 +69,6 @@ HISTORY_FIELDS = (
 )
 MAX_STATUS_ROWS = 50_000
 CHUNK = 1000
-
-
-def text(value: Any) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def integer(value: Any) -> int | None:
-    return value if type(value) is int else None
 
 
 class TaskStatus(BaseModel):
@@ -85,22 +87,31 @@ class TaskStatus(BaseModel):
 
     @classmethod
     def from_ksc(cls, row: JsonObject) -> TaskStatus:
-        code = integer(row.get("state_code"))
-        progress = integer(row.get("completed_percent"))
-        event_id = integer(row.get("src_event_id"))
+        code = optional_integer(row.get("state_code"))
+        progress = optional_integer(row.get("completed_percent"))
+        event_id = optional_integer(row.get("src_event_id"))
         return cls(
-            host_id=text(row.get("hostname")),
-            host_name=text(row.get("hostdn")),
-            domain=text(row.get("domain_name")),
+            host_id=optional_text(row.get("hostname")),
+            host_name=optional_text(row.get("hostdn")),
+            domain=optional_text(row.get("domain_name")),
             state_code=code,
             state=STATE_CODES.get(code, "unknown") if code is not None else "no_data",
             progress_percent=progress if progress is not None and 0 <= progress <= 100 else None,
-            attempts=integer(row.get("try_count")),
-            description=text(row.get("state_descr")),
-            started_at=text(row.get("start_time")),
-            finished_at=text(row.get("finish_time")),
+            attempts=optional_integer(row.get("try_count")),
+            description=optional_text(row.get("state_descr")),
+            started_at=optional_text(row.get("start_time")),
+            finished_at=optional_text(row.get("finish_time")),
             source_event_id=str(event_id) if event_id is not None else None,
         )
+
+
+class TaskCoverage(BaseModel):
+    selected_hosts: int
+    assessed_hosts: int
+    unknown_hosts: int
+    no_data_hosts: int
+    missing_group_host_ids: int
+    explicit_host_scope: bool
 
 
 class TaskReport(BaseModel):
@@ -116,6 +127,7 @@ class TaskReport(BaseModel):
     unidentified_rows: int
     source: str = "Tasks.ResetHostIteratorForTaskStatusEx"
     summary: dict[str, int]
+    coverage: TaskCoverage
     total: int
     items: list[TaskStatus]
     offset: int = 0
@@ -191,11 +203,14 @@ async def report_task(
     owner = await task_group(inventory.session, task_id)
     rows = await task_status_rows(inventory.session, task_id)
     hosts = None
+    missing_group_host_ids = 0
     if group_id is not None:
+        group_rows = await inventory.group_hosts(group_id, include_subgroups)
+        missing_group_host_ids = sum(not optional_text(row.get(HOST_ID)) for row in group_rows)
         hosts = {
             row[HOST_ID]: row
-            for row in await inventory.group_hosts(group_id, include_subgroups)
-            if isinstance(row.get(HOST_ID), str) and (host_id is None or row[HOST_ID] == host_id)
+            for row in group_rows
+            if optional_text(row.get(HOST_ID)) and (host_id is None or row[HOST_ID] == host_id)
         }
     elif host_id is not None:
         hosts = {host_id: {HOST_ID: host_id}}
@@ -210,8 +225,8 @@ async def report_task(
             continue
         if hosts is not None:
             host = hosts[item.host_id]
-            item.group_path = text(host.get("grp_full_name"))
-            item.host_name = item.host_name or text(host.get("KLHST_WKS_DN"))
+            item.group_path = optional_text(host.get("grp_full_name"))
+            item.host_name = item.host_name or optional_text(host.get("KLHST_WKS_DN"))
         selected_id = item.host_id
         previous = statuses.get(selected_id)
         if previous is not None and previous != item:
@@ -229,11 +244,20 @@ async def report_task(
             if selected not in statuses:
                 statuses[selected] = TaskStatus(
                     host_id=selected,
-                    host_name=text(host.get("KLHST_WKS_DN")),
-                    group_path=text(host.get("grp_full_name")),
+                    host_name=optional_text(host.get("KLHST_WKS_DN")),
+                    group_path=optional_text(host.get("grp_full_name")),
                     state="no_data",
                 )
     items = sorted(statuses.values(), key=lambda item: item.host_id or "")
+    counts = Counter(item.state for item in items)
+    coverage = TaskCoverage(
+        selected_hosts=len(items),
+        assessed_hosts=len(items) - counts["unknown"] - counts["no_data"],
+        unknown_hosts=counts["unknown"],
+        no_data_hosts=counts["no_data"],
+        missing_group_host_ids=missing_group_host_ids,
+        explicit_host_scope=hosts is not None,
+    )
     items = [item for item in items if state is None or item.state == state]
     return TaskReport(
         scope=inventory.scope,
@@ -247,6 +271,7 @@ async def report_task(
         source_rows=len(rows),
         unidentified_rows=unidentified,
         summary=dict(Counter(i.state for i in items)),
+        coverage=coverage,
         total=len(items),
         items=items,
     )
@@ -259,6 +284,7 @@ class TaskHistory(BaseModel):
     host_id: str
     period: UtcPeriod
     source: str = "Tasks.GetTaskHistory"
+    collected_at: datetime
     total: int
     offset: int
     next_offset: int | None
@@ -314,6 +340,7 @@ async def task_history(
             task_group_id=owner,
             host_id=host_id,
             period=period,
+            collected_at=datetime.now(UTC),
             total=total,
             offset=offset,
             next_offset=next_page_offset(offset, len(items), total),
@@ -321,68 +348,3 @@ async def task_history(
         )
     finally:
         await session.cleanup("EventProcessing.ReleaseIterator", iterator)
-
-
-def build_task_workbook(report: TaskReport) -> bytes:
-    stream = BytesIO()
-    with Workbook(stream, {"constant_memory": True}) as workbook:
-        _, header = workbook_formats(workbook)
-        summary = workbook.add_worksheet("Сводка")
-        summary.set_column("A:A", 36)
-        summary.set_column("B:B", 50)
-        rows = [
-            ("Показатель", "Значение"),
-            ("Сервер", report.scope.server_url),
-            ("Виртуальный сервер", report.scope.virtual_server),
-            ("ID задачи", report.task_id),
-            ("Группа задачи", report.task_group_id),
-            ("Фильтр группы", report.group_id),
-            ("Подгруппы", str(report.include_subgroups)),
-            ("Фильтр хоста", report.host_id),
-            ("Фильтр состояния", report.state),
-            ("Собрано", report.collected_at.isoformat()),
-            ("Всего хостов", report.total),
-            ("Строк без ID хоста", report.unidentified_rows),
-            *report.summary.items(),
-        ]
-        for index, row in enumerate(rows):
-            write_row(summary, index, row, header if index == 0 else None)
-        sheet = workbook.add_worksheet("Хосты")
-        columns = (
-            "ID хоста",
-            "Имя",
-            "Домен",
-            "Группа",
-            "Состояние",
-            "Код",
-            "Прогресс",
-            "Попытки",
-            "Описание",
-            "Начало (UTC)",
-            "Завершение (UTC)",
-            "ID события",
-        )
-        sheet.set_column(0, len(columns) - 1, 28)
-        write_row(sheet, 0, columns, header)
-        for index, item in enumerate(report.items, 1):
-            write_row(
-                sheet,
-                index,
-                (
-                    item.host_id,
-                    item.host_name,
-                    item.domain,
-                    item.group_path,
-                    item.state,
-                    item.state_code,
-                    item.progress_percent,
-                    item.attempts,
-                    item.description,
-                    item.started_at,
-                    item.finished_at,
-                    item.source_event_id,
-                ),
-            )
-        sheet.freeze_panes(1, 0)
-        sheet.autofilter(0, 0, len(report.items), len(columns) - 1)
-    return stream.getvalue()

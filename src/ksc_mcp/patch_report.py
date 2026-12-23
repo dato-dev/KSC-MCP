@@ -1,14 +1,76 @@
 from datetime import datetime
-from io import BytesIO
+from typing import Literal
 
-from pydantic import BaseModel
-from xlsxwriter import Workbook
+from pydantic import BaseModel, Field
 
 from .inventory import Inventory, next_page_offset
-from .patch_status import PatchSummary, summarize_patches
+from .patch_status import (
+    PATCH_FIELDS,
+    InstallationState,
+    PatchObservation,
+    PatchSummary,
+    patch_observations,
+    summarize_patches,
+    timestamp_quality,
+)
 from .settings import KscScope
-from .vulnerability_report import Coverage, Finding, PatchFilters, group_vulnerabilities
-from .workbook import workbook_formats, write_row
+from .vulnerability_report import Coverage, Finding, VulnerabilityFilters, group_vulnerabilities
+from .wire import JsonObject, KscError
+
+
+class PatchFinding(Finding):
+    patches: list[PatchObservation]
+    agent_contact_quality: Literal["recent", "old", "unknown"]
+
+
+class PatchFilters(VulnerabilityFilters):
+    state: Literal["current", "historical", "all"] = "all"
+    host_id: str | None = Field(default=None, min_length=1, max_length=256)
+    instance_id: int | None = Field(default=None, gt=0, strict=True)
+    instance_uid: str | None = Field(default=None, min_length=1, max_length=256)
+    installation_state: InstallationState | None = None
+    stale_hours: int = Field(default=24, ge=1, le=8760, strict=True)
+
+    def matches(self, item: Finding) -> bool | None:
+        if self.instance_id is not None and item.instance_id != self.instance_id:
+            return False if item.instance_id is not None else None
+        if self.instance_uid is not None and item.instance_uid != self.instance_uid:
+            return False if item.instance_uid is not None else None
+        return super().matches(item)
+
+    def source_fields(self) -> tuple[str, ...]:
+        return (*super().source_fields(), *PATCH_FIELDS)
+
+    def includes_host(self, host_id: str) -> bool:
+        return self.host_id is None or self.host_id == host_id
+
+    def select_finding(
+        self, host: JsonObject, rows: list[JsonObject], coverage: Coverage, now: datetime
+    ) -> PatchFinding | None:
+        item = super().select_finding(host, rows, coverage, now)
+        if item is None:
+            return None
+        patches = patch_observations(rows, now, self.stale_hours)
+        if self.installation_state not in (None, "unknown", "missing_link") and any(
+            patch.state in ("unknown", "missing_link") for patch in patches
+        ):
+            coverage.unassessable_findings += 1
+        selected = [
+            patch
+            for patch in patches
+            if self.installation_state is None or patch.state == self.installation_state
+        ]
+        if not selected:
+            return None
+        details = item.model_dump()
+        details["patch_ids"] = sorted({p.patch_id for p in selected if p.patch_id is not None})
+        return PatchFinding(
+            **details,
+            patches=selected,
+            agent_contact_quality=timestamp_quality(
+                item.last_agent_connection, now, self.stale_hours
+            ),
+        )
 
 
 class PatchReport(BaseModel):
@@ -21,7 +83,7 @@ class PatchReport(BaseModel):
     source: str = "v_vapm_vulnerability"
     filters: PatchFilters
     summary: PatchSummary
-    items: list[Finding]
+    items: list[PatchFinding]
     total: int
     offset: int = 0
     next_offset: int | None = None
@@ -46,6 +108,9 @@ async def group_patch_status(
     inventory: Inventory, group_id: int, include_subgroups: bool, filters: PatchFilters
 ) -> PatchReport:
     selection = await group_vulnerabilities(inventory, group_id, include_subgroups, filters)
+    items = [item for item in selection.items if isinstance(item, PatchFinding)]
+    if len(items) != selection.total:
+        raise KscError("Unexpected patch report finding type")
     return PatchReport(
         scope=selection.scope,
         group_id=group_id,
@@ -55,102 +120,6 @@ async def group_patch_status(
         coverage=selection.coverage,
         filters=filters,
         total=selection.total,
-        items=selection.items,
-        summary=summarize_patches([item.patches for item in selection.items]),
+        items=items,
+        summary=summarize_patches([item.patches for item in items]),
     )
-
-
-def build_patch_workbook(report: PatchReport) -> bytes:
-    stream = BytesIO()
-    with Workbook(stream, {"constant_memory": True}) as workbook:
-        _, header = workbook_formats(workbook)
-        summary = workbook.add_worksheet("Сводка")
-        summary.set_column("A:A", 38)
-        summary.set_column("B:B", 55)
-        rows = [
-            ("Показатель", "Значение"),
-            ("Сервер", report.scope.server_url),
-            ("Виртуальный сервер", report.scope.virtual_server),
-            ("Группа", report.group_id),
-            ("Путь группы", report.group_path),
-            ("Источник", report.source),
-            ("Подгруппы", str(report.include_subgroups)),
-            ("Фильтры", report.filters.model_dump_json()),
-            ("Собрано", report.collected_at.isoformat()),
-            ("Находок", report.summary.findings),
-            ("Неполная выборка", str(report.coverage.partial)),
-            ("Хостов в области", report.coverage.total_hosts),
-            ("Хостов без строк", report.coverage.hosts_without_rows),
-            ("Хостов с ошибкой", report.coverage.error_hosts),
-            ("Строк источника", report.coverage.source_rows),
-            ("Строк без ID хоста", report.coverage.unmatched_host_rows),
-            ("Строк без ID находки", report.coverage.unidentified_rows),
-            ("Не хватает данных для фильтра", report.coverage.unassessable_findings),
-            *report.summary.by_installation_state.items(),
-            *report.summary.by_timestamp_quality.items(),
-        ]
-        for i, row in enumerate(rows):
-            write_row(summary, i, row, header if i == 0 else None)
-        patches = workbook.add_worksheet("Исправления")
-        columns = (
-            "Хост",
-            "Группа",
-            "ID находки",
-            "UID находки",
-            "CVE",
-            "Компонент",
-            "Версия",
-            "Последняя связь с агентом",
-            "Состояние находки",
-            "Исчезла",
-            "Назначено",
-            "ID исправления на хосте",
-            "ID исправления",
-            "Состояние",
-            "Код",
-            "Изменение состояния (UTC)",
-            "Завершение исправления",
-            "ID задачи",
-            "Состояние плана",
-            "Возраст состояния",
-        )
-        patches.set_column(0, len(columns) - 1, 25)
-        write_row(patches, 0, columns, header)
-        index = 1
-        for item in report.items:
-            for patch in item.patches:
-                write_row(
-                    patches,
-                    index,
-                    (
-                        item.host_id,
-                        item.group_path,
-                        item.instance_id,
-                        item.instance_uid,
-                        ", ".join(item.cves),
-                        item.component,
-                        item.version,
-                        item.last_agent_connection,
-                        item.state,
-                        item.disappeared_at,
-                        str(item.fix_assigned),
-                        patch.host_patch_id,
-                        patch.patch_id,
-                        patch.state,
-                        patch.state_code,
-                        patch.observed_at,
-                        patch.patch_completed_at,
-                        patch.task_id,
-                        patch.plan_state,
-                        patch.timestamp_quality,
-                    ),
-                )
-                index += 1
-        patches.freeze_panes(1, 0)
-        patches.autofilter(0, 0, index - 1, len(columns) - 1)
-        if report.coverage.error_host_ids:
-            errors = workbook.add_worksheet("Ошибки чтения")
-            write_row(errors, 0, ("ID хоста из недоступной партии",), header)
-            for index, host_id in enumerate(report.coverage.error_host_ids, 1):
-                write_row(errors, index, (host_id,))
-    return stream.getvalue()

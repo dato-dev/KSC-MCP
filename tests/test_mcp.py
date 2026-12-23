@@ -3417,7 +3417,11 @@ async def test_patch_status_report_and_export_use_documented_evidence(
         }
         for i, code in enumerate((3, 4, 5, 6, 7, 0), 1)
     ]
-    rows += [rows[0], {**vulnerability_rows[-1], "nPatchDbId": None}]
+    rows += [
+        rows[0],
+        {**vulnerability_rows[-1], "nPatchDbId": 10},
+        {**vulnerability_rows[-1], "nPatchDbId": 11},
+    ]
     async with mcp_client(vulnerability_backend(rows, [])) as client:
         args = {"group_id": 7}
         result = await rpc(
@@ -3431,9 +3435,11 @@ async def test_patch_status_report_and_export_use_documented_evidence(
             "failed": 1,
             "reboot_required": 1,
             "unknown": 1,
-            "missing_link": 1,
+            "missing_link": 2,
         }
         assert report["summary"]["findings"] == 2
+        assert [p["patch_id"] for p in report["items"][1]["patches"]] == [10, 11]
+        assert report["items"][0]["agent_contact_quality"] == "unknown"
         assert report["items"][0]["fix_assigned"] is True
         assert report["items"][0]["patches"][0]["observed_at"] == "2026-12-01T10:00:00Z"
         filtered = await rpc(
@@ -3446,6 +3452,9 @@ async def test_patch_status_report_and_export_use_documented_evidence(
         )
         export = filtered["structuredContent"]
         assert export["report"]["summary"]["findings"] == 1
+        assert export["report"]["coverage"]["partial"]
+        assert export["report"]["coverage"]["unassessable_findings"] == 2
+        assert export["report"]["items"][0]["patch_ids"] == [4]
         response = await client.get(export["download_url"])
     book = load_workbook(BytesIO(response.content), read_only=True)
     try:
@@ -3504,6 +3513,9 @@ async def test_group_task_status_and_export() -> None:
             {"name": "report_group_task_status", "arguments": {**base, "host_id": "missing"}},
         )
         assert result["structuredContent"]["items"][0]["state"] == "no_data"
+        # One group host no longer has a record, so a failed-only report must
+        # retain its separate coverage counter.
+        statuses.pop(1)
         result = await rpc(
             client,
             "tools/call",
@@ -3514,6 +3526,8 @@ async def test_group_task_status_and_export() -> None:
         )
         export = result["structuredContent"]
         assert export["report"]["total"] == 1
+        assert export["report"]["coverage"]["no_data_hosts"] == 1
+        assert export["report"]["coverage"]["selected_hosts"] == 3
         response = await client.get(export["download_url"])
     assert released == ["task-status"] * 3
     book = load_workbook(BytesIO(response.content), read_only=True)

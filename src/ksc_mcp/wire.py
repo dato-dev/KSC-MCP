@@ -75,6 +75,18 @@ def as_rows(value: Any, source: str) -> list[JsonObject]:
     return [as_object(row, source) for row in value]
 
 
+def optional_text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def optional_integer(value: Any) -> int | None:
+    return value if type(value) is int else None
+
+
+def positive_integer(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
 def as_count(value: Any, source: str) -> int:
     if type(value) is not int or value < 0:
         raise KscError(f"Unexpected KSC count in {source}")

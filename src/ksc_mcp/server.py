@@ -40,7 +40,8 @@ from .incidents import (
 )
 from .inventory import ExecutablePage, Inventory, Page, SoftwarePage
 from .logging import configure_logging, elapsed_ms
-from .patch_report import PatchReport, build_patch_workbook, group_patch_status
+from .patch_report import PatchFilters, PatchReport, group_patch_status
+from .patch_workbook import build_patch_workbook
 from .protection_report import (
     DEFAULT_PROTECTION_PAGE_SIZE,
     DEFAULT_STALE_AFTER_HOURS,
@@ -71,15 +72,14 @@ from .task_status import (
     TaskId,
     TaskReport,
     TaskState,
-    build_task_workbook,
     report_task,
     task_history,
 )
+from .task_workbook import build_task_workbook
 from .time_period import UtcPeriod
 from .vulnerability_report import PAGE_SIZE as VULNERABILITY_PAGE_SIZE
 from .vulnerability_report import (
     GroupVulnerabilities,
-    PatchFilters,
     VulnerabilityFilters,
     group_vulnerabilities,
 )
