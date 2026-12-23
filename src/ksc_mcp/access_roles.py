@@ -1,10 +1,13 @@
+import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel
 
-from .inventory import Inventory, next_page_offset, order_by
+from .inventory import Inventory, ViewLimitExceeded, next_page_offset, order_by
 from .settings import KscScope
 from .wire import JsonObject, KscError, as_object, optional_text, positive_integer
 
@@ -21,6 +24,26 @@ ROLE_LIMIT = 500
 ASSIGNMENT_LIMIT = 50_000
 PAGE_SIZE = 25
 DefinitionStatus = Literal["available", "partial", "unavailable", "error"]
+AreaKey = tuple[str, str, str]
+AREA_IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]{1,256}")
+
+
+@dataclass
+class PermissionSide:
+    observed: set[AreaKey] = dataclass_field(default_factory=set)
+    unknown: set[AreaKey] = dataclass_field(default_factory=set)
+    readable: bool = False
+    partial: bool = False
+
+    def count(self) -> int | None:
+        return len(self.observed) if self.readable else None
+
+
+@dataclass
+class PermissionEvidence:
+    allow: PermissionSide = dataclass_field(default_factory=PermissionSide)
+    deny: PermissionSide = dataclass_field(default_factory=PermissionSide)
+    status: DefinitionStatus = "unavailable"
 
 
 class RoleOverview(BaseModel):
@@ -37,9 +60,13 @@ class RoleOverview(BaseModel):
 
 
 class AreaOverview(BaseModel):
+    product: str
+    version: str
     area: str
     roles_with_allow: int
     roles_with_deny: int
+    roles_with_unknown_allow: int
+    roles_with_unknown_deny: int
 
 
 class RoleSummary(BaseModel):
@@ -58,10 +85,12 @@ class RoleSummary(BaseModel):
 
 
 class AssignmentCoverage(BaseModel):
-    status: Literal["not_requested", "available", "error"]
+    status: Literal["not_requested", "available", "error", "limit_exceeded"]
+    source_rows: int | None = None
     visible_rows: int | None = None
     unmatched_role_rows: int | None = None
     out_of_scope_rows: int | None = None
+    partial: bool = False
 
 
 class AccessRoleReport(BaseModel):
@@ -76,11 +105,16 @@ class AccessRoleReport(BaseModel):
     areas: list[AreaOverview]
     items: list[RoleOverview]
     total: int
+    partial: bool
+    role_source_row_limit: int = ROLE_LIMIT
+    assignment_source_row_limit: int = ASSIGNMENT_LIMIT
+    snapshot: str = "Each page reads the current KSC data again."
     offset: int = 0
     next_offset: int | None = None
     interpretation: str = (
         "Role-definition counts and visible assignment rows; effective user rights "
-        "and unique account counts are outside this report."
+        "and unique account counts are outside this report. Visibility depends on "
+        "the KSC service account permissions."
     )
 
     def page(self, offset: int, limit: int) -> AccessRoleReport:
@@ -98,49 +132,70 @@ def boolean(value: object) -> bool | None:
     return value if type(value) is bool else None
 
 
-def permission_areas(
-    products: object,
-) -> tuple[DefinitionStatus, set[str], set[str]]:
-    if not isinstance(products, dict):
-        return "unavailable", set(), set()
-    allowed: set[str] = set()
-    denied: set[str] = set()
-    partial = False
-    for versions in products.values():
-        if not isinstance(versions, dict):
-            partial = True
+def read_permission_side(
+    entries: object, product: str, version: str, target: PermissionSide
+) -> None:
+    if not isinstance(entries, list):
+        target.partial = True
+        return
+    if not entries:
+        target.readable = True
+    for entry in entries:
+        data = entry.get("data") if isinstance(entry, dict) else None
+        if not isinstance(data, dict):
+            target.partial = True
             continue
-        for permissions in versions.values():
-            if not isinstance(permissions, dict):
-                partial = True
+        if not data:
+            target.readable = True
+        for area, definition in data.items():
+            if not isinstance(area, str) or not AREA_IDENTIFIER.fullmatch(area):
+                target.partial = True
                 continue
-            for key, target in (("role_perm_allowed", allowed), ("role_perm_denied", denied)):
-                entries = permissions.get(key)
-                if not isinstance(entries, list):
-                    partial = True
-                    continue
-                for entry in entries:
-                    data = entry.get("data") if isinstance(entry, dict) else None
-                    if not isinstance(data, dict):
-                        partial = True
-                        continue
-                    for area, definition in data.items():
-                        mask = (
-                            definition.get("operation_mask")
-                            if isinstance(definition, dict)
-                            else None
-                        )
-                        if (
-                            not isinstance(area, str)
-                            or not area
-                            or len(area) > 256
-                            or type(mask) is not int
-                            or not -(2**31) <= mask < 2**32
-                        ):
-                            partial = True
-                        elif mask != 0:
-                            target.add(area)
-    return ("partial" if partial else "available"), allowed, denied
+            key = (product, version, area)
+            mask = definition.get("operation_mask") if isinstance(definition, dict) else None
+            if type(mask) is not int or not -(2**31) <= mask < 2**32:
+                target.partial = True
+                target.unknown.add(key)
+            else:
+                target.readable = True
+                if mask != 0:
+                    target.observed.add(key)
+
+
+def permission_areas(products: object) -> PermissionEvidence:
+    evidence = PermissionEvidence()
+    if not isinstance(products, dict):
+        return evidence
+    if not products:
+        evidence.allow.readable = evidence.deny.readable = True
+    malformed = False
+    for product, versions in products.items():
+        if (
+            not isinstance(product, str)
+            or not AREA_IDENTIFIER.fullmatch(product)
+            or not isinstance(versions, dict)
+            or not versions
+        ):
+            malformed = True
+            continue
+        for version, permissions in versions.items():
+            if (
+                not isinstance(version, str)
+                or not AREA_IDENTIFIER.fullmatch(version)
+                or not isinstance(permissions, dict)
+            ):
+                malformed = True
+                continue
+            read_permission_side(
+                permissions.get("role_perm_allowed"), product, version, evidence.allow
+            )
+            read_permission_side(
+                permissions.get("role_perm_denied"), product, version, evidence.deny
+            )
+    evidence.status = (
+        "partial" if malformed or evidence.allow.partial or evidence.deny.partial else "available"
+    )
+    return evidence
 
 
 async def role_catalog(inventory: Inventory) -> list[JsonObject]:
@@ -179,8 +234,10 @@ async def assignment_counts(
             limit=ASSIGNMENT_LIMIT,
             max_total=ASSIGNMENT_LIMIT,
         )
+    except ViewLimitExceeded:
+        return AssignmentCoverage(status="limit_exceeded", partial=True), counts
     except KscError:
-        return AssignmentCoverage(status="error"), counts
+        return AssignmentCoverage(status="error", partial=True), counts
     unmatched = 0
     outside = 0
     for row in page.items:
@@ -194,9 +251,11 @@ async def assignment_counts(
             counts[identifier] += 1
     return AssignmentCoverage(
         status="available",
-        visible_rows=page.total,
+        source_rows=page.total,
+        visible_rows=page.total - outside,
         unmatched_role_rows=unmatched,
         out_of_scope_rows=outside,
+        partial=bool(unmatched or outside),
     ), counts
 
 
@@ -211,8 +270,10 @@ async def review_roles(inventory: Inventory, group_id: int | None) -> AccessRole
         else:
             by_role[role_id].append(row)
     assignments, counts = await assignment_counts(inventory, group_id, set(by_role))
-    allow_counts: Counter[str] = Counter()
-    deny_counts: Counter[str] = Counter()
+    allow_counts: Counter[AreaKey] = Counter()
+    deny_counts: Counter[AreaKey] = Counter()
+    unknown_allow: Counter[AreaKey] = Counter()
+    unknown_deny: Counter[AreaKey] = Counter()
     items = []
     for role_id, records in sorted(by_role.items()):
         metadata: JsonObject = {}
@@ -235,12 +296,13 @@ async def review_roles(inventory: Inventory, group_id: int | None) -> AccessRole
                 ),
                 "role definition",
             )
-            status, allowed, denied = permission_areas(definition.get("role_products"))
+            evidence = permission_areas(definition.get("role_products"))
         except KscError:
-            status, allowed, denied = "error", set(), set()
-        allow_counts.update(allowed)
-        deny_counts.update(denied)
-        available = status in ("available", "partial")
+            evidence = PermissionEvidence(status="error")
+        allow_counts.update(evidence.allow.observed)
+        deny_counts.update(evidence.deny.observed)
+        unknown_allow.update(evidence.allow.unknown)
+        unknown_deny.update(evidence.deny.unknown)
         items.append(
             RoleOverview(
                 role_id=role_id,
@@ -248,9 +310,9 @@ async def review_roles(inventory: Inventory, group_id: int | None) -> AccessRole
                 built_in=boolean(metadata.get("KLHST_ACL_ROLE_BUILT_IN")),
                 inherited_from_primary=boolean(metadata.get("KLHST_ACL_ROLE_INHERITED")),
                 read_only_definition=boolean(definition.get("KLHST_ACL_ROLE_READ_ONLY")),
-                definition_status=status,
-                allowed_areas=len(allowed) if available else None,
-                denied_areas=len(denied) if available else None,
+                definition_status=evidence.status,
+                allowed_areas=evidence.allow.count(),
+                denied_areas=evidence.deny.count(),
                 assignment_rows=counts[role_id] if assignments.status == "available" else None,
                 metadata_conflicts=conflicts,
             )
@@ -277,10 +339,34 @@ async def review_roles(inventory: Inventory, group_id: int | None) -> AccessRole
         assignments=assignments,
         areas=[
             AreaOverview(
-                area=area, roles_with_allow=allow_counts[area], roles_with_deny=deny_counts[area]
+                product=key[0],
+                version=key[1],
+                area=key[2],
+                roles_with_allow=allow_counts[key],
+                roles_with_deny=deny_counts[key],
+                roles_with_unknown_allow=unknown_allow[key],
+                roles_with_unknown_deny=unknown_deny[key],
             )
-            for area in sorted(allow_counts.keys() | deny_counts.keys())
+            for key in sorted(
+                allow_counts.keys()
+                | deny_counts.keys()
+                | unknown_allow.keys()
+                | unknown_deny.keys()
+            )
         ],
         items=items,
         total=len(items),
+        partial=bool(
+            unidentified
+            or assignments.partial
+            or any(
+                item.definition_status != "available"
+                or item.metadata_conflicts
+                or item.name is None
+                or item.built_in is None
+                or item.inherited_from_primary is None
+                or item.read_only_definition is None
+                for item in items
+            )
+        ),
     )

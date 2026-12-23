@@ -3759,7 +3759,15 @@ async def test_access_review_aggregates_visible_roles_and_group_assignments() ->
             assert report["assignments"]["visible_rows"] == 4
             assert report["assignments"]["unmatched_role_rows"] == 1
             assert report["areas"] == [
-                {"area": "AREA_REPORTS", "roles_with_allow": 2, "roles_with_deny": 1}
+                {
+                    "product": "test",
+                    "version": "1",
+                    "area": "AREA_REPORTS",
+                    "roles_with_allow": 2,
+                    "roles_with_deny": 1,
+                    "roles_with_unknown_allow": 0,
+                    "roles_with_unknown_deny": 0,
+                }
             ]
             assert report["items"][0]["assignment_rows"] == 2 - offset
             assert report["items"][0]["allowed_areas"] == 1
@@ -3799,6 +3807,19 @@ async def test_access_review_retains_catalog_when_assignments_fail() -> None:
         assert report["items"][2]["definition_status"] == "error"
         assert report["items"][2]["allowed_areas"] is None
         assert "SrvView.ReleaseIterator" in methods
+        export = await rpc(
+            client, "tools/call", {"name": "export_access_roles", "arguments": {"group_id": 7}}
+        )
+        result_file = await client.get(export["structuredContent"]["download_url"])
+        assert result_file.status_code == 200
+        book = load_workbook(BytesIO(result_file.content), read_only=True)
+        try:
+            summary = dict(book["Сводка"].values)
+            assert summary["Строк назначений"] is None
+            assert summary["Статус назначений"] == "error"
+            assert summary["Ошибок чтения определений"] == 1
+        finally:
+            book.close()
         methods.clear()
         result = await rpc(client, "tools/call", {"name": "report_access_roles", "arguments": {}})
         assert result["structuredContent"]["assignments"]["status"] == "not_requested"
@@ -3841,7 +3862,127 @@ async def test_access_review_exposes_partial_definitions_and_missing_role_metada
     assert report["summary"]["definitions_unavailable"] == 1
     assert report["summary"]["definition_errors"] == 1
     assert report["areas"] == [
-        {"area": "AREA_REPORTS", "roles_with_allow": 1, "roles_with_deny": 0}
+        {
+            "product": "test",
+            "version": "1",
+            "area": "AREA_OTHER",
+            "roles_with_allow": 0,
+            "roles_with_deny": 0,
+            "roles_with_unknown_allow": 1,
+            "roles_with_unknown_deny": 0,
+        },
+        {
+            "product": "test",
+            "version": "1",
+            "area": "AREA_REPORTS",
+            "roles_with_allow": 1,
+            "roles_with_deny": 0,
+            "roles_with_unknown_allow": 0,
+            "roles_with_unknown_deny": 0,
+        },
     ]
     assert report["items"][0]["definition_status"] == "partial"
+    assert report["items"][0]["denied_areas"] is None
     assert report["items"][1]["allowed_areas"] is None
+
+
+@pytest.mark.anyio
+async def test_access_review_distinguishes_product_areas_and_outside_group_rows() -> None:
+    normal = access_roles_backend([])
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        data = json.loads(request.content)
+        if method == "HstAccessControl.GetRole" and data["nId"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "PxgRetVal": {
+                        "role_products": {
+                            "product-a": {
+                                "1": {
+                                    "role_perm_allowed": [
+                                        {"data": {"AREA_COMMON": {"operation_mask": 1}}}
+                                    ],
+                                    "role_perm_denied": [],
+                                }
+                            },
+                            "product-b": {
+                                "2": {
+                                    "role_perm_allowed": [],
+                                    "role_perm_denied": [
+                                        {"data": {"AREA_COMMON": {"operation_mask": 2}}}
+                                    ],
+                                }
+                            },
+                        }
+                    }
+                },
+            )
+        if method == "SrvView.GetRecordRange":
+            return httpx.Response(
+                200,
+                json={
+                    "pRecords": {
+                        "KLCSP_ITERATOR_ARRAY": [
+                            {"nRoleId": 1, "nGroupId": 7},
+                            {"nRoleId": 2, "nGroupId": 7},
+                            {"nRoleId": 1, "nGroupId": 8},
+                            {"nRoleId": 3},
+                        ]
+                    }
+                },
+            )
+        return normal(request)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client, "tools/call", {"name": "export_access_roles", "arguments": {"group_id": 7}}
+        )
+        export = result["structuredContent"]
+        response = await client.get(export["download_url"])
+    report = export["report"]
+    assert report["assignments"]["source_rows"] == 4
+    assert report["assignments"]["visible_rows"] == 2
+    assert report["assignments"]["out_of_scope_rows"] == 2
+    assert report["partial"]
+    assert report["items"][0]["assignment_rows"] == 1
+    assert [
+        (a["product"], a["roles_with_allow"], a["roles_with_deny"])
+        for a in report["areas"]
+        if a["area"] == "AREA_COMMON"
+    ] == [("product-a", 1, 0), ("product-b", 0, 1)]
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert dict(book["Сводка"].values)["Строк назначений"] == 2
+        common = [row for row in book["Функциональные области"].values if row[2] == "AREA_COMMON"]
+        assert [row[:5] for row in common] == [
+            ("product-a", "1", "AREA_COMMON", 1, 0),
+            ("product-b", "2", "AREA_COMMON", 0, 1),
+        ]
+    finally:
+        book.close()
+
+
+@pytest.mark.anyio
+async def test_access_review_refuses_truncated_assignment_totals() -> None:
+    methods = []
+    normal = access_roles_backend(methods)
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method == "SrvView.GetRecordCount":
+            return httpx.Response(200, json={"PxgRetVal": 50001})
+        assert method != "SrvView.GetRecordRange"
+        return normal(request)
+
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client, "tools/call", {"name": "report_access_roles", "arguments": {"group_id": 7}}
+        )
+    report = result["structuredContent"]
+    assert report["assignments"]["status"] == "limit_exceeded"
+    assert report["assignments"]["visible_rows"] is None
+    assert report["assignment_source_row_limit"] == 50000
+    assert report["partial"]
+    assert "SrvView.ReleaseIterator" in methods

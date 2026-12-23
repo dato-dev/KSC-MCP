@@ -17,6 +17,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.datastructures import URL
 
+from .access_roles import PAGE_SIZE as ACCESS_ROLE_PAGE_SIZE
 from .access_roles import AccessRoleReport, review_roles
 from .access_workbook import build_access_workbook
 from .detection_workbook import build_detection_workbook
@@ -225,7 +226,7 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
     async def report_access_roles(
         group_id: GroupId | None = None,
         offset: Offset = 0,
-        limit: Limit = 25,
+        limit: Limit = ACCESS_ROLE_PAGE_SIZE,
     ) -> AccessRoleReport:
         """Review role-definition metadata and aggregate group assignment rows for audits.
 
@@ -251,7 +252,7 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
                     base_url, "ksc-access-roles.xlsx", build_access_workbook, report
                 ),
                 expires_in_seconds=EXPORT_TTL_SECONDS,
-                report=report.page(0, 25),
+                report=report.page(0, ACCESS_ROLE_PAGE_SIZE),
             )
 
     @mcp.tool(annotations=read_only)
