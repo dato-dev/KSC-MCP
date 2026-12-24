@@ -10,10 +10,11 @@
 
 ```sh
 docker context ls
-docker buildx build --platform linux/amd64 --load -t ksc-mcp:0.1.0 .
+docker buildx build --pull --no-cache-filter base --platform linux/amd64 --load -t ksc-mcp:0.1.0 .
 docker image inspect ksc-mcp:0.1.0 --format '{{.Os}}/{{.Architecture}}'
 docker save ksc-mcp:0.1.0 | gzip > ksc-mcp-0.1.0-linux-amd64.tar.gz
 shasum -a 256 ksc-mcp-0.1.0-linux-amd64.tar.gz
+trivy image --input ksc-mcp-0.1.0-linux-amd64.tar.gz --scanners vuln --severity HIGH,CRITICAL --exit-code 1
 ```
 
 Убедитесь, что выбран локальный Docker-контекст. При использовании OrbStack
@@ -28,7 +29,10 @@ gzip -dc ksc-mcp-0.1.0-linux-amd64.tar.gz | docker load
 docker image inspect ksc-mcp:0.1.0 --format '{{.Os}}/{{.Architecture}}'
 ```
 
-Сборка использует зафиксированные зависимости из `uv.lock`. На рабочем сервере
+Сборка использует Python 3.15 на Alpine и зависимости из `uv.lock`.
+`uv` используется на этапе сборки. Финальный образ содержит приложение
+и готовое окружение без `uv` и `pip`. Опция `--no-cache-filter base`
+заново применяет обновления пакетов Alpine при сборке. На рабочем сервере
 достаточно установленного Docker с Compose (`docker compose`), сетевого доступа к KSC и к клиентам MCP.
 
 ## 2. Задайте настройки KSC и запустите контейнер

@@ -1,0 +1,61 @@
+name: SBOM
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: dato1/ksc-mcp:latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+        with:
+          version: v0.77.0
+
+      - name: Generate Docker image SBOM
+        run: trivy image --platform linux/amd64 --format cyclonedx -o "$RUNNER_TEMP/sbom-docker-image.cdx.json" "$IMAGE"
+
+      - name: Generate source code SBOM
+        run: trivy fs --format cyclonedx -o "$RUNNER_TEMP/sbom-source-code.cdx.json" .
+
+      - name: Upload CycloneDX reports
+        id: reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: |
+            ${{ runner.temp }}/sbom-docker-image.cdx.json
+            ${{ runner.temp }}/sbom-source-code.cdx.json
+          if-no-files-found: error
+
+      - name: Publish SBOM summary
+        shell: bash
+        env:
+          REPORT_URL: ${{ steps.reports.outputs.artifact-url }}
+        run: |
+          summary_row() {
+            jq -r --arg target "$1" '
+              .components | "| \($target) | \(length) | \(map(select(.type == "library")) | length) |"
+            ' "$RUNNER_TEMP/$2"
+          }
+
+          {
+            echo '## SBOM'
+            echo
+            echo '| Target | Components | Libraries |'
+            echo '| --- | ---: | ---: |'
+            summary_row "$IMAGE (linux/amd64)" sbom-docker-image.cdx.json
+            summary_row "Source ($GITHUB_SHA)" sbom-source-code.cdx.json
+            echo
+            echo "[Download both CycloneDX reports]($REPORT_URL)"
+          } >> "$GITHUB_STEP_SUMMARY"

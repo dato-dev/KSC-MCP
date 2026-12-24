@@ -6,6 +6,7 @@ permissions:
   contents: read
 
 jobs:
+
   security:
     uses: ./.github/workflows/security.yaml
     permissions:
@@ -13,3 +14,9 @@ jobs:
       actions: read
       pull-requests: write
       security-events: write
+
+  build:
+    uses: ./.github/workflows/build.yaml
+
+  sbom:
+    uses: ./.github/workflows/sbom.yaml
