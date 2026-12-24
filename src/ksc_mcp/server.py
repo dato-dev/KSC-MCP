@@ -20,6 +20,8 @@ from starlette.datastructures import URL
 from .access_roles import PAGE_SIZE as ACCESS_ROLE_PAGE_SIZE
 from .access_roles import AccessRoleReport, review_roles
 from .access_workbook import build_access_workbook
+from .audit_revisions import AUDIT_PAGE_SIZE, AuditQuery, AuditReport, report_revisions
+from .audit_workbook import build_audit_workbook
 from .detection_workbook import build_detection_workbook
 from .detections import (
     DEFAULT_DETECTION_PAGE_SIZE,
@@ -96,6 +98,12 @@ Offset = Annotated[int, Field(ge=0, le=2_147_483_647, strict=True)]
 Limit = Annotated[int, Field(ge=1, le=100, strict=True)]
 EventExportLimit = Annotated[int, Field(ge=1, le=MAX_EVENT_EXPORT_SIZE, strict=True)]
 IncidentExportLimit = Annotated[int, Field(ge=1, le=MAX_INCIDENT_EXPORT_SIZE, strict=True)]
+
+
+class AuditRevisionExport(BaseModel):
+    download_url: str
+    expires_in_seconds: int
+    report: AuditReport
 
 
 class AccessRoleExport(BaseModel):
@@ -221,6 +229,36 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         content = await to_thread.run_sync(builder, report)
         token = exports.save(filename, content)
         return urljoin(str(base_url), f"{EXPORT_PATH.lstrip('/')}/{token}")
+
+    @mcp.tool(annotations=read_only)
+    async def report_object_revisions(
+        query: AuditQuery,
+        offset: Offset = 0,
+        limit: Limit = AUDIT_PAGE_SIZE,
+    ) -> AuditReport:
+        """Review retained audit revision metadata for one policy, task or group in a UTC period.
+
+        Pass a decimal string object ID from the relevant KSC listing. The report
+        describes visible history. Only item details are paginated.
+        """
+        async with inventory("report_object_revisions") as ksc:
+            report = await report_revisions(ksc, query)
+            return report.page(offset, limit)
+
+    @mcp.tool(annotations=create_export)
+    async def export_object_revisions(query: AuditQuery, ctx: Context) -> AuditRevisionExport:
+        """Export safe object revision metadata and its summary from one KSC scan."""
+        base_url = export_base_url(ctx)
+        async with tool_activity("export_object_revisions"), export_slots:
+            async with client.session() as session:
+                report = await report_revisions(Inventory(session), query)
+            return AuditRevisionExport(
+                download_url=await download_url(
+                    base_url, "ksc-object-revisions.xlsx", build_audit_workbook, report
+                ),
+                expires_in_seconds=EXPORT_TTL_SECONDS,
+                report=report.page(0, AUDIT_PAGE_SIZE),
+            )
 
     @mcp.tool(annotations=read_only)
     async def report_access_roles(
