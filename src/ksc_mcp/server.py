@@ -235,14 +235,19 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         query: AuditQuery,
         offset: Offset = 0,
         limit: Limit = AUDIT_PAGE_SIZE,
+        selection_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None,
     ) -> AuditReport:
         """Review retained audit revision metadata for one policy, task or group in a UTC period.
 
         Pass a decimal string object ID from the relevant KSC listing. The report
-        describes visible history. Only item details are paginated.
+        describes visible history. Pass selection_id from the first page with next_offset.
         """
-        async with inventory("report_object_revisions") as ksc:
-            report = await report_revisions(ksc, query)
+        if offset and selection_id is None:
+            raise ValueError("Pass selection_id from the first page with a nonzero offset")
+        async with tool_activity("report_object_revisions"):
+            report = await report_revisions(client, query)
+            if report.selection_id and selection_id and report.selection_id != selection_id:
+                raise ValueError("The audit selection changed. Request the first page again.")
             return report.page(offset, limit)
 
     @mcp.tool(annotations=create_export)
@@ -250,8 +255,7 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         """Export safe object revision metadata and its summary from one KSC scan."""
         base_url = export_base_url(ctx)
         async with tool_activity("export_object_revisions"), export_slots:
-            async with client.session() as session:
-                report = await report_revisions(Inventory(session), query)
+            report = await report_revisions(client, query)
             return AuditRevisionExport(
                 download_url=await download_url(
                     base_url, "ksc-object-revisions.xlsx", build_audit_workbook, report

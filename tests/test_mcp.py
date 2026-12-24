@@ -3996,6 +3996,8 @@ def audit_revision_backend(
     read_error: bool = False,
     total: int | None = None,
     trash: bool = False,
+    object_code: int = 1,
+    object_number: int = 9007199254740993,
 ) -> Callable[[httpx.Request], httpx.Response]:
     def backend(request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
@@ -4006,7 +4008,10 @@ def audit_revision_backend(
                 body = {"PxgRetVal": "session"}
             case "SrvView.ResetIterator":
                 assert payload["wstrViewName"] == "ExtAudObjects"
-                options = {"ObjId": {"type": "long", "value": 9007199254740993}, "ObjType": 1}
+                options = {
+                    "ObjId": {"type": "long", "value": object_number},
+                    "ObjType": object_code,
+                }
                 if trash:
                     options["ViewInTrash"] = True
                 assert payload["pParams"] == options
@@ -4066,6 +4071,7 @@ async def test_audit_revision_report_and_workbook_share_safe_metadata() -> None:
         {**base, "ObjTime": "unparseable", "ObjRevision": 3, "OpCode": 99},
         {**base, "ObjRevision": 8, "OpCode": 16, "ObjType": 8},
         {**base, "ObjRevision": 9, "OpCode": 2, "ObjTime": "2026-12-02T00:00:00Z"},
+        {"ObjRevision": 4, "ObjTime": stamp, "OpCode": 4},
     ]
     query = {
         "object_type": "policy",
@@ -4075,18 +4081,29 @@ async def test_audit_revision_report_and_workbook_share_safe_metadata() -> None:
     }
     methods = []
     async with mcp_client(audit_revision_backend(rows, methods)) as client:
+        selection_id = None
         for offset, revision in ((0, 1), (1, 2), (2, 3)):
             result = await rpc(
                 client,
                 "tools/call",
                 {
                     "name": "report_object_revisions",
-                    "arguments": {"query": query, "offset": offset, "limit": 1},
+                    "arguments": {
+                        "query": query,
+                        "offset": offset,
+                        "limit": 1,
+                        "selection_id": selection_id,
+                    },
                 },
             )
             report = result["structuredContent"]
+            if selection_id is None:
+                selection_id = report["selection_id"]
+            assert report["selection_id"] == selection_id
+            rows.reverse()
             assert report["status"] == "partial"
-            assert report["source_rows"] == 5 and report["total"] == 3
+            assert report["source_rows"] == 6 and report["total"] == 3
+            assert report["unverified_scope_rows"] == 1
             assert report["out_of_scope_rows"] == 1 and report["out_of_period_rows"] == 1
             assert report["summary"]["unverified_time_rows"] == 1
             assert report["summary"]["by_operation"] == {
@@ -4197,3 +4214,144 @@ async def test_audit_revision_rejects_invalid_scope_before_ksc(change: dict[str,
             },
         )
     assert result["isError"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("object_type", "code"), [("task", 2), ("group", 8)])
+async def test_audit_revision_resolves_task_and_administration_group(
+    object_type: str,
+    code: int,
+) -> None:
+    rows = [
+        {
+            "ObjId": {"type": "long", "value": 9007199254740993},
+            "ObjType": code,
+            "ObjRevision": 1,
+            "ObjTime": "2026-12-01T10:00:00Z",
+            "OpCode": 8,
+        }
+    ]
+    methods = []
+    async with mcp_client(audit_revision_backend(rows, methods, object_code=code)) as client:
+        response = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_object_revisions",
+                "arguments": {
+                    "query": {
+                        "object_id": "9007199254740993",
+                        "object_type": object_type,
+                        "start_time": "2026-12-01T00:00:00Z",
+                        "end_time": "2026-12-02T00:00:00Z",
+                    }
+                },
+            },
+        )
+    report = response["structuredContent"]
+    assert report["status"] == "available" and report["items"][0]["operation"] == "renamed"
+    assert methods.count("SrvView.ReleaseIterator") == 1
+
+
+@pytest.mark.anyio
+async def test_audit_revision_rejects_old_selection_after_expiration() -> None:
+    base = {
+        "ObjId": {"type": "long", "value": 9007199254740993},
+        "ObjType": 1,
+        "ObjTime": "2026-12-01T10:00:00Z",
+        "OpCode": 2,
+    }
+    rows = [{**base, "ObjRevision": i} for i in [1, 2, 3]]
+    query = {
+        "object_type": "policy",
+        "object_id": "9007199254740993",
+        "start_time": "2026-12-01T00:00:00Z",
+        "end_time": "2026-12-02T00:00:00Z",
+    }
+    async with mcp_client(audit_revision_backend(rows, [])) as client:
+        response = await rpc(
+            client,
+            "tools/call",
+            {"name": "report_object_revisions", "arguments": {"query": query, "limit": 1}},
+        )
+        first = response["structuredContent"]
+        assert first["items"][0]["revision"] == 1
+        rows.pop(0)
+        changed = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_object_revisions",
+                "arguments": {
+                    "query": query,
+                    "limit": 1,
+                    "offset": first["next_offset"],
+                    "selection_id": first["selection_id"],
+                },
+            },
+        )
+    assert changed["isError"]
+    assert "selection changed" in str(changed)
+
+
+@pytest.mark.anyio
+async def test_audit_revision_accepts_zero_for_managed_devices_group() -> None:
+    rows = [
+        {
+            "ObjId": {"type": "long", "value": 0},
+            "ObjType": 8,
+            "ObjRevision": 1,
+            "ObjTime": "2026-12-01T10:00:00Z",
+            "OpCode": 4,
+        }
+    ]
+    async with mcp_client(
+        audit_revision_backend(rows, [], object_code=8, object_number=0)
+    ) as client:
+        response = await rpc(
+            client,
+            "tools/call",
+            {
+                "name": "report_object_revisions",
+                "arguments": {
+                    "query": {
+                        "object_id": "0",
+                        "object_type": "group",
+                        "start_time": "2026-12-01T00:00:00Z",
+                        "end_time": "2026-12-02T00:00:00Z",
+                    }
+                },
+            },
+        )
+    report = response["structuredContent"]
+    assert report["status"] == "available" and report["total"] == 1
+
+
+@pytest.mark.anyio
+async def test_audit_revision_handles_ksc_session_failure_in_report_and_export() -> None:
+    def backend(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/Session.StartSession")
+        return httpx.Response(200, json={"PxgError": {"code": 1195, "message": "fixture-private"}})
+
+    query = {
+        "object_type": "policy",
+        "object_id": "42",
+        "start_time": "2026-12-01T00:00:00Z",
+        "end_time": "2026-12-02T00:00:00Z",
+    }
+    async with mcp_client(backend) as client:
+        result = await rpc(
+            client, "tools/call", {"name": "report_object_revisions", "arguments": {"query": query}}
+        )
+        report = result["structuredContent"]
+        assert report["status"] == "read_error" and report["total"] is None
+        assert "fixture-private" not in str(report)
+        export = await rpc(
+            client, "tools/call", {"name": "export_object_revisions", "arguments": {"query": query}}
+        )
+        response = await client.get(export["structuredContent"]["download_url"])
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert dict(book["Сводка"].values)["Статус чтения"] == "read_error"
+    finally:
+        book.close()

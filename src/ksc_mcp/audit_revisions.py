@@ -1,13 +1,15 @@
+import json
 from collections import Counter
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, model_validator
 
 from .inventory import Inventory, ViewLimitExceeded, next_page_offset
 from .settings import KscScope
 from .time_period import UtcPeriod
-from .wire import JsonObject, KscError, optional_integer, optional_text, positive_integer
+from .wire import JsonObject, KscClient, KscError, optional_integer, optional_text, positive_integer
 
 AUDIT_VIEW = "ExtAudObjects"
 AUDIT_FIELDS = ("ObjId", "ObjType", "ObjRevision", "ObjTime", "OpCode", "UserId")
@@ -34,26 +36,32 @@ class AuditQuery(UtcPeriod):
     object_id: Annotated[
         str,
         Field(
-            pattern=r"^[1-9][0-9]{0,18}$",
+            pattern=r"^(?:0|[1-9][0-9]{0,18})$",
             max_length=19,
-            description="Positive KSC object ID as a decimal string",
+            description="Decimal KSC object ID. Zero identifies the Managed devices group.",
         ),
     ]
     view_in_trash: bool = Field(
         default=False, strict=True, description="Read revisions of a deleted object"
     )
 
-    @field_validator("object_id")
-    @classmethod
-    def validate_object_id(cls, value: str) -> str:
-        if int(value) > MAX_OBJECT_ID:
+    @model_validator(mode="after")
+    def validate_object_id(self) -> AuditQuery:
+        if int(self.object_id) > MAX_OBJECT_ID:
             raise ValueError("Object ID exceeds the signed 64-bit KSC range")
-        return value
+        if self.object_id == "0" and self.object_type != "group":
+            raise ValueError("Zero is valid only for the Managed devices group")
+        return self
+
+    @property
+    def identity(self) -> tuple[int, int]:
+        return int(self.object_id), OBJECT_TYPES[self.object_type]
 
     def options(self) -> JsonObject:
+        object_id, object_type = self.identity
         params: JsonObject = {
-            "ObjId": {"type": "long", "value": int(self.object_id)},
-            "ObjType": OBJECT_TYPES[self.object_type],
+            "ObjId": {"type": "long", "value": object_id},
+            "ObjType": object_type,
         }
         if self.view_in_trash:
             params["ViewInTrash"] = True
@@ -123,6 +131,7 @@ class AuditReport(BaseModel):
     status: Literal["available", "empty", "partial", "read_error", "limit_exceeded"]
     source_rows: int | None = None
     out_of_scope_rows: int | None = None
+    unverified_scope_rows: int | None = None
     out_of_period_rows: int | None = None
     summary: RevisionSummary | None = None
     total: int | None = None
@@ -130,12 +139,13 @@ class AuditReport(BaseModel):
     next_offset: int | None = None
     items: list[RevisionRecord] = Field(default_factory=list)
     error: str | None = None
+    selection_id: str | None = None
     audit_recording_status: Literal["unknown"] = "unknown"
     coverage: str = (
         "KSC retention and service account access determine visible history. "
         "ExtAudObjects does not expose whether audit recording is enabled."
     )
-    snapshot: str = "Each page reads the current KSC data again."
+    snapshot: str = "Each page reads KSC again and verifies the previous selection ID."
 
     def page(self, offset: int, limit: int) -> AuditReport:
         items = self.items[offset : offset + limit]
@@ -159,43 +169,38 @@ def revision_order(item: RevisionRecord) -> tuple[bool, datetime, int, int, str]
     )
 
 
-async def report_revisions(inventory: Inventory, query: AuditQuery) -> AuditReport:
+async def report_revisions(client: KscClient, query: AuditQuery) -> AuditReport:
     try:
-        page = await inventory.view(
-            AUDIT_VIEW,
-            AUDIT_FIELDS,
-            sort=AUDIT_ORDER,
-            filter_text=f"(&{''.join(query.period_filters('ObjTime'))})",
-            params=query.options(),
-            limit=AUDIT_ROW_LIMIT,
-            max_total=AUDIT_ROW_LIMIT,
-        )
-    except ViewLimitExceeded as exc:
-        return AuditReport(
-            scope=inventory.scope,
-            query=query,
-            collected_at=datetime.now(UTC),
-            status="limit_exceeded",
-            error=str(exc),
-        )
+        async with client.session() as session:
+            page = await Inventory(session).view(
+                AUDIT_VIEW,
+                AUDIT_FIELDS,
+                sort=AUDIT_ORDER,
+                filter_text=f"(&{''.join(query.period_filters('ObjTime'))})",
+                params=query.options(),
+                limit=AUDIT_ROW_LIMIT,
+                max_total=AUDIT_ROW_LIMIT,
+            )
     except KscError as exc:
         return AuditReport(
-            scope=inventory.scope,
+            scope=client.scope,
             query=query,
             collected_at=datetime.now(UTC),
-            status="read_error",
+            status="limit_exceeded" if isinstance(exc, ViewLimitExceeded) else "read_error",
             error=str(exc),
         )
-    expected_id = int(query.object_id)
-    expected_type = OBJECT_TYPES[query.object_type]
+    expected_id, expected_type = query.identity
     items = []
     outside_scope = 0
+    unverified_scope = 0
     outside_period = 0
     for row in page.items:
-        if (
-            optional_integer(row.get("ObjId")) != expected_id
-            or optional_integer(row.get("ObjType")) != expected_type
-        ):
+        row_id = optional_integer(row.get("ObjId"))
+        row_type = positive_integer(row.get("ObjType"))
+        if row_id is None or not 0 <= row_id <= MAX_OBJECT_ID or row_type is None:
+            unverified_scope += 1
+            continue
+        if row_id != expected_id or row_type != expected_type:
             outside_scope += 1
             continue
         item = RevisionRecord.from_ksc(row)
@@ -215,17 +220,22 @@ async def report_revisions(inventory: Inventory, query: AuditQuery) -> AuditRepo
         unknown_actor_rows=sum(item.actor == "unknown" for item in items),
     )
     status = "empty" if page.total == 0 else "available"
-    if outside_scope or outside_period or summary.incomplete_rows:
+    if outside_scope or unverified_scope or outside_period or summary.incomplete_rows:
         status = "partial"
-    return AuditReport(
-        scope=inventory.scope,
+    report = AuditReport(
+        scope=client.scope,
         query=query,
         collected_at=datetime.now(UTC),
         status=status,
         source_rows=page.total,
         out_of_scope_rows=outside_scope,
+        unverified_scope_rows=unverified_scope,
         out_of_period_rows=outside_period,
         summary=summary,
         total=len(items),
         items=items,
     )
+    # Bind an offset to the same sanitized selection, even if source order changes.
+    selection = report.model_dump(mode="json", exclude={"collected_at", "selection_id"})
+    encoded = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()
+    return report.model_copy(update={"selection_id": sha256(encoded).hexdigest()})
