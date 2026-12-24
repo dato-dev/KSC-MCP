@@ -17,6 +17,12 @@ jobs:
 
   build:
     uses: ./.github/workflows/build.yaml
+    needs: security
+    secrets:
+      DOCKERHUB_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
 
   sbom:
     uses: ./.github/workflows/sbom.yaml
+    needs:
+      - security
+      - build
