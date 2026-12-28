@@ -83,7 +83,10 @@ async def build_host_card(
     products = await read("managed_products", inventory.products(host_id))
     software = await read("third_party_software_versions", inventory.software_inventory(host_id))
     versions = (
-        {name: filter_software(software, name) for name in ("multifactor", "rt_edr")}
+        {
+            name: filter_software(software, name, inventory.software_products)
+            for name in inventory.software_products
+        }
         if software
         else None
     )

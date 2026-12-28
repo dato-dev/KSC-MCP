@@ -3,7 +3,7 @@ from base64 import b64encode
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import AnyHttpUrl, BaseModel, Field, SecretStr, model_validator
+from pydantic import AnyHttpUrl, BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,16 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_ignore_empty=True, hide_input_in_errors=True
     )
+
+    ksc_software_products: dict[str, list[str]] = {}
+
+    @field_validator("ksc_software_products")
+    @classmethod
+    def validate_products(cls, products: dict[str, list[str]]) -> dict[str, list[str]]:
+        for key, aliases in products.items():
+            if not aliases or any(not any(c.isalnum() for c in name) for name in [key, *aliases]):
+                raise ValueError("Each product needs a valid key and at least one search term")
+        return products
 
     ksc_url: AnyHttpUrl
     ksc_username: str | None = None

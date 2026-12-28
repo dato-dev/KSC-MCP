@@ -68,7 +68,6 @@ from .settings import Settings
 from .software_report import (
     DEFAULT_SOFTWARE_REPORT_PAGE_SIZE,
     GroupSoftwareReport,
-    ProductSelection,
     group_software_report,
 )
 from .software_workbook import build_software_workbook
@@ -345,7 +344,7 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
 
         If ambiguous, ask the user to choose a candidate and retry with its host_id. Pass
         next_candidate_offset as candidate_offset to see more exact matches for the same query.
-        Managed product versions include the KSC Network Agent. Multifactor and RT EDR come from
+        Managed product versions include the KSC Network Agent. Other versions come from
         software inventory. The card includes group policies, host profiles and running local tasks.
         For OS or kernel questions use host.os_name, os_version and linux_kernel_version
         (numeric KSC version, not a distribution or full uname string). Report missing data.
@@ -682,9 +681,8 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
         """Read installed applications and their DisplayVersion from the KSC software registry.
 
         Resolve the computer with search_hosts and pass its internal host_id. When the user
-        names a specific application, search for its name (e.g. "Агент RT Protect EDR").
-        Search display name, publisher or product ID. RT EDR includes RT Protect EDR,
-        Solar EDR and the Linux avd package. Report DisplayVersion when present. no_data
+        names a specific application, search for its name (e.g. "Example Editor").
+        Search display name, publisher or product ID. Report DisplayVersion when present. no_data
         means KSC returned no inventory, not proof of absence. For service binaries or
         missing software data, try search_host_executables with the binary name.
         """
@@ -697,7 +695,7 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
     ) -> ExecutablePage:
         """Find application or service binaries recorded by KSC on a Windows or Linux host.
 
-        Use a file or product name, e.g. avd, avd.service or WinSvc.exe. For installed
+        Use a file or product name, e.g. demoagent, demoagent.service or WinSvc.exe. For installed
         package versions use list_host_software first. File and product versions here
         describe observed files. LAST_START_TIME is historical. KSC file records cannot
         confirm service registration, current state or absence.
@@ -766,15 +764,15 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
     @mcp.tool(annotations=read_only)
     async def report_group_software_versions(
         group_id: GroupId,
-        product: ProductSelection = "both",
+        product: str | None = None,
         include_subgroups: bool = True,
         offset: Offset = 0,
         limit: Limit = DEFAULT_SOFTWARE_REPORT_PAGE_SIZE,
     ) -> GroupSoftwareReport:
-        """Report inventoried Multifactor and RT EDR component versions across a KSC group.
+        """Report inventoried application versions across a KSC group.
 
-        Find group_id with list_groups. By default include descendant groups and both products.
-        Set product to multifactor or rt_edr (includes Linux avd) to report one family.
+        Find group_id with list_groups. By default include descendant groups and all configured
+        products. Set product to an application name or configured key.
         For a single computer prefer list_host_software. no_data leaves installation unknown.
         Only host details are paginated. Coverage and version counts cover the full scope.
         """
@@ -792,7 +790,7 @@ def register_tools(mcp: FastMCP, client: KscClient, exports: ReportExports) -> N
     async def export_group_software_versions(
         group_id: GroupId,
         ctx: Context,
-        product: ProductSelection = "both",
+        product: str | None = None,
         include_subgroups: bool = True,
     ) -> SoftwareReportExport:
         """Create an Excel download for the full group and return a preview from the same scan.

@@ -15,8 +15,7 @@ from .inventory import (
 )
 from .wire import JsonObject, KscError
 
-Product = Literal["multifactor", "rt_edr"]
-ProductSelection = Literal["both", "multifactor", "rt_edr"]
+Product = str
 InventoryStatus = Literal["found", "not_found", "no_data", "error"]
 INVENTORY_STATUSES: tuple[InventoryStatus, ...] = ("found", "not_found", "no_data", "error")
 DEFAULT_SOFTWARE_REPORT_PAGE_SIZE = 25
@@ -76,7 +75,7 @@ async def read_host_software(
         return {product: ProductInventory(status="no_data", matches=[]) for product in products}
     result = {}
     for product in products:
-        matches = filter_software(entries, product)
+        matches = filter_software(entries, product, inventory.software_products)
         for match in matches:
             if not isinstance(match.get("DisplayVersion"), str):
                 match["DisplayVersion"] = None
@@ -91,10 +90,13 @@ async def group_software_report(
     group_id: int,
     *,
     include_subgroups: bool,
-    product: ProductSelection,
+    product: str | None,
     offset: int,
     limit: int | None,
 ) -> GroupSoftwareReport:
+    products = tuple(inventory.software_products) if product is None else (product,)
+    if not products:
+        raise ValueError("Specify product or configure KSC_SOFTWARE_PRODUCTS")
     group = await inventory.group(group_id)
     group_path = group.get(GROUP_PATH)
     rows = await inventory.group_hosts(group_id, include_subgroups)
@@ -104,7 +106,6 @@ async def group_software_report(
         path = row.get(GROUP_PATH, group_path if host.group_id == group_id else None)
         hosts[host.host_id] = (host, path)
 
-    products: tuple[Product, ...] = ("multifactor", "rt_edr") if product == "both" else (product,)
     coverage = {selected: dict.fromkeys(INVENTORY_STATUSES, 0) for selected in products}
     versions: Counter[tuple[Product, str, str | None]] = Counter()
     details: list[HostSoftware] = []

@@ -71,6 +71,10 @@ async def mcp_client(
     settings = Settings.model_validate(
         {
             "ksc_url": "https://ksc.example.org:13299",
+            "ksc_software_products": {
+                "editor": ["Example Editor"],
+                "viewer": ["Demo Viewer", "Example Viewer Pro", "demoagent"],
+            },
             "ksc_username": "reader",
             "ksc_password": "secret-ksc-password",
             "mcp_bearer_token": TOKEN,
@@ -512,11 +516,11 @@ async def test_excel_export_download_contains_the_same_report_and_all_hosts(
                     return httpx.Response(403)
                 software = {
                     "host-00": [
-                        {"DisplayName": "=MULTIFACTOR Logon", "DisplayVersion": "001.10"},
-                        {"DisplayName": "MULTIFACTOR Logon", "DisplayVersion": "{=1+1}"},
+                        {"DisplayName": "=Example Editor", "DisplayVersion": "001.10"},
+                        {"DisplayName": "Example Editor", "DisplayVersion": "{=1+1}"},
                     ],
                     "host-01": [{"DisplayName": "Other software", "DisplayVersion": "1.2"}],
-                    "host-26": [{"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"}],
+                    "host-26": [{"DisplayName": "Demo Viewer", "DisplayVersion": "2.1"}],
                 }
                 body = {"PxgRetVal": {"KLEVP_EA_PARAM_1": software.get(host_id, [])}}
             case "Session.EndSession" | "ChunkAccessor.Release":
@@ -567,11 +571,11 @@ async def test_excel_export_download_contains_the_same_report_and_all_hosts(
         assert metadata["Путь группы"] == report["group_path"]
         assert metadata["Вложенные группы"] == "Да"
         assert metadata["Всего хостов"] == report["total_hosts"] == 27
-        assert ("Мультифактор", 1, 2, 23, 1) in summary
-        assert ("RT EDR", 1, 2, 23, 1) in summary
+        assert ("editor", 1, 2, 23, 1) in summary
+        assert ("viewer", 1, 2, 23, 1) in summary
         assert all(
             (
-                {"multifactor": "Мультифактор", "rt_edr": "RT EDR"}[row["product"]],
+                row["product"],
                 row["component"],
                 row["version"],
                 row["host_count"],
@@ -582,9 +586,7 @@ async def test_excel_export_download_contains_the_same_report_and_all_hosts(
         )
         details = list(workbook["Хосты"].iter_rows(min_row=2))
         assert len(details) == 55
-        assert any(
-            row[0].value == "host-26" and row[8].value == "Solar EDR Agent" for row in details
-        )
+        assert any(row[0].value == "host-26" and row[8].value == "Demo Viewer" for row in details)
         assert any(
             row[0].value == "host-26" and row[4].value == "Managed/Servers/SQL" for row in details
         )
@@ -595,10 +597,10 @@ async def test_excel_export_download_contains_the_same_report_and_all_hosts(
             "Ошибка запроса",
         }
         name, version = next(
-            (row[8], row[9]) for row in details if row[8].value == "=MULTIFACTOR Logon"
+            (row[8], row[9]) for row in details if row[8].value == "=Example Editor"
         )
         assert (name.value, name.data_type, version.value, version.data_type) == (
-            "=MULTIFACTOR Logon",
+            "=Example Editor",
             "s",
             "001.10",
             "s",
@@ -645,20 +647,20 @@ async def test_group_software_report_counts_all_hosts_and_keeps_inventory_states
         }
         for name, group_id in [("a", 7), ("b", 8), ("c", 8), ("d", 8)]
     ]
-    app = {"DisplayName": "MULTIFACTOR Logon", "DisplayVersion": "1.5.1"}
+    app = {"DisplayName": "Example Editor", "DisplayVersion": "1.5.1"}
     software = {
         "a": [
             app,
             app,
             {**app, "DisplayVersion": "1.4.0"},
-            {"DisplayName": "Smart EDR", "DisplayVersion": "5.0"},
+            {"DisplayName": "Other App", "DisplayVersion": "5.0"},
         ],
         "b": [
             app,
-            {"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"},
-            {"DisplayName": "Агент RT Protect EDR", "DisplayVersion": "3.4.5-test"},
+            {"DisplayName": "Demo Viewer", "DisplayVersion": "2.1"},
+            {"DisplayName": "Example Viewer Pro", "DisplayVersion": "3.4.5-test"},
             {
-                "DisplayName": "Multi-Factor Authentication Server",
+                "DisplayName": "Example Server",
                 "DisplayVersion": "8.0",
                 "Publisher": "Microsoft Corporation",
             },
@@ -728,39 +730,39 @@ async def test_group_software_report_counts_all_hosts_and_keeps_inventory_states
     assert report["total_hosts"] == 4
     assert report["next_offset"] == 1
     assert report["coverage"] == {
-        "multifactor": {"found": 2, "not_found": 0, "no_data": 1, "error": 1},
-        "rt_edr": {"found": 1, "not_found": 1, "no_data": 1, "error": 1},
+        "editor": {"found": 2, "not_found": 0, "no_data": 1, "error": 1},
+        "viewer": {"found": 1, "not_found": 1, "no_data": 1, "error": 1},
     }
     assert report["versions"] == [
         {
-            "product": "multifactor",
-            "component": "MULTIFACTOR Logon",
+            "product": "editor",
+            "component": "Example Editor",
             "version": "1.4.0",
             "host_count": 1,
         },
         {
-            "product": "multifactor",
-            "component": "MULTIFACTOR Logon",
+            "product": "editor",
+            "component": "Example Editor",
             "version": "1.5.1",
             "host_count": 2,
         },
-        {"product": "rt_edr", "component": "Solar EDR Agent", "version": "2.1", "host_count": 1},
+        {"product": "viewer", "component": "Demo Viewer", "version": "2.1", "host_count": 1},
         {
-            "product": "rt_edr",
-            "component": "Агент RT Protect EDR",
+            "product": "viewer",
+            "component": "Example Viewer Pro",
             "version": "3.4.5-test",
             "host_count": 1,
         },
     ]
-    assert report["hosts"][0]["products"]["rt_edr"]["status"] == "not_found"
-    assert len(report["hosts"][0]["products"]["multifactor"]["matches"]) == 3
+    assert report["hosts"][0]["products"]["viewer"]["status"] == "not_found"
+    assert len(report["hosts"][0]["products"]["editor"]["matches"]) == 3
     assert len(report["hosts"]) == 1
     second_page = later["structuredContent"]
     assert second_page["coverage"] == report["coverage"]
     assert second_page["versions"] == report["versions"]
     assert second_page["next_offset"] is None
     assert [row["group_path"] for row in second_page["hosts"]] == ["Managed/Servers/SQL"] * 3
-    assert [row["products"]["rt_edr"]["status"] for row in second_page["hosts"]] == [
+    assert [row["products"]["viewer"]["status"] for row in second_page["hosts"]] == [
         "found",
         "no_data",
         "error",
@@ -811,13 +813,13 @@ async def test_group_software_report_can_limit_scope_and_scan_past_one_ksc_chunk
                                 "item-1": {
                                     "type": "params",
                                     "value": {
-                                        "DisplayName": "Solar EDR Agent",
+                                        "DisplayName": "Demo Viewer",
                                         "DisplayVersion": {"unexpected": True},
                                     },
                                 },
                                 "item-2": {
                                     "type": "params",
-                                    "value": {"DisplayName": "MULTIFACTOR Logon"},
+                                    "value": {"DisplayName": "Example Editor"},
                                 },
                             }
                         }
@@ -836,7 +838,7 @@ async def test_group_software_report_can_limit_scope_and_scan_past_one_ksc_chunk
                 "name": "report_group_software_versions",
                 "arguments": {
                     "group_id": 7,
-                    "product": "rt_edr",
+                    "product": "viewer",
                     "include_subgroups": False,
                     "offset": 102,
                     "limit": 1,
@@ -848,12 +850,12 @@ async def test_group_software_report_can_limit_scope_and_scan_past_one_ksc_chunk
     assert chunks == [(0, 100), (100, 3)]
     assert len(seen_inventory) == report["total_hosts"] == 103
     assert report["coverage"] == {
-        "rt_edr": {"found": 1, "not_found": 0, "no_data": 102, "error": 0},
+        "viewer": {"found": 1, "not_found": 0, "no_data": 102, "error": 0},
     }
     assert report["hosts"][0]["host_id"] == "host-102"
     assert report["next_offset"] is None
     assert report["versions"] == [
-        {"product": "rt_edr", "component": "Solar EDR Agent", "version": None, "host_count": 1},
+        {"product": "viewer", "component": "Demo Viewer", "version": None, "host_count": 1},
     ]
 
 
@@ -913,14 +915,14 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
                             {
                                 "type": "params",
                                 "value": {
-                                    "DisplayName": "MULTIFACTOR Logon",
+                                    "DisplayName": "Example Editor",
                                     "DisplayVersion": "1.5.1",
                                 },
                             },
                             {
                                 "type": "params",
                                 "value": {
-                                    "DisplayName": "Агент RT Protect EDR",
+                                    "DisplayName": "Example Viewer Pro",
                                     "DisplayVersion": "2.1",
                                 },
                             },
@@ -981,11 +983,9 @@ async def test_host_card_combines_inventory_policies_and_running_tasks() -> None
     assert card["host"]["last_agent_connection"] == "2026-12-17T17:00:00Z"
     assert card["group"]["grp_full_name"] == "Managed/Servers"
     assert card["managed_products"][0]["ConnProdVersion"] == "15.0.0.12912"
-    assert card["third_party_software_versions"]["multifactor"][0]["DisplayVersion"] == "1.5.1"
-    assert (
-        card["third_party_software_versions"]["rt_edr"][0]["DisplayName"] == "Агент RT Protect EDR"
-    )
-    assert card["third_party_software_versions"]["rt_edr"][0]["DisplayVersion"] == "2.1"
+    assert card["third_party_software_versions"]["editor"][0]["DisplayVersion"] == "1.5.1"
+    assert card["third_party_software_versions"]["viewer"][0]["DisplayName"] == "Example Viewer Pro"
+    assert card["third_party_software_versions"]["viewer"][0]["DisplayVersion"] == "2.1"
     assert card["effective_policies"][0]["KLPOL_INHERITED"]
     assert card["active_policy_profiles"]["items"][0]["KLSSPOL_PRF_NAME"] == "Server profile"
     assert card["running_local_tasks"]["items"][0]["txtDisplayName"] == "Scan"
@@ -1253,20 +1253,20 @@ async def test_vulnerability_view_releases_iterator_when_ksc_returns_an_error() 
 @pytest.mark.parametrize(
     ("query", "expected_names"),
     [
-        ("RT EDR", ["Solar EDR Agent", "Агент RT Protect EDR"]),
-        ("rt_edr", ["Solar EDR Agent", "Агент RT Protect EDR"]),
-        ("RT Protect EDR", ["Агент RT Protect EDR"]),
-        ("Агент RT Protect EDR", ["Агент RT Protect EDR"]),
+        ("VIEW_ER", ["Demo Viewer", "Example Viewer Pro"]),
+        ("viewer", ["Demo Viewer", "Example Viewer Pro"]),
+        ("Viewer Pro", ["Example Viewer Pro"]),
+        ("Example Viewer Pro", ["Example Viewer Pro"]),
     ],
 )
 async def test_third_party_versions_use_host_inventory(
     query: str, expected_names: list[str]
 ) -> None:
     applications = [
-        {"DisplayName": "Solar EDR Agent", "DisplayVersion": "2.1"},
-        {"DisplayName": "Агент RT Protect EDR", "DisplayVersion": "3.4.5-test"},
-        {"DisplayName": "Smart EDR", "DisplayVersion": "1.0"},
-        {"DisplayName": "RT Protect Other", "DisplayVersion": "1.0"},
+        {"DisplayName": "Demo Viewer", "DisplayVersion": "2.1"},
+        {"DisplayName": "Example Viewer Pro", "DisplayVersion": "3.4.5-test"},
+        {"DisplayName": "Other App", "DisplayVersion": "1.0"},
+        {"DisplayName": "Example Other", "DisplayVersion": "1.0"},
     ]
 
     def backend(request: httpx.Request) -> httpx.Response:
@@ -2741,7 +2741,7 @@ async def test_linux_card_uses_kernel_pair_and_human_os_version() -> None:
                     "PxgRetVal": {
                         "GNRL_EA_PARAM_1": [
                             {"ProductID": "unnamed-product"},
-                            {"DisplayName": "avd", "DisplayVersion": "1.3.0"},
+                            {"DisplayName": "demoagent", "DisplayVersion": "1.3.0"},
                         ]
                     }
                 }
@@ -2761,8 +2761,8 @@ async def test_linux_card_uses_kernel_pair_and_human_os_version() -> None:
     assert host.get("linux_kernel_version") == "5.4.0.153"
     card = result["structuredContent"]["card"]
     assert card["software_inventory_count"] == 2
-    assert card["third_party_software_versions"]["rt_edr"] == [
-        {"DisplayName": "avd", "DisplayVersion": "1.3.0"}
+    assert card["third_party_software_versions"]["viewer"] == [
+        {"DisplayName": "demoagent", "DisplayVersion": "1.3.0"}
     ]
     assert host["os_name"] == "Ubuntu"
     assert host["os_version"] == "20.04 LTS"
@@ -2779,7 +2779,7 @@ async def test_linux_card_uses_kernel_pair_and_human_os_version() -> None:
                     {
                         "type": "params",
                         "value": {
-                            "DisplayName": "Агент RT Protect EDR",
+                            "DisplayName": "Example Viewer Pro",
                             "DisplayVersion": "3.4",
                             "UninstallString": "private",
                         },
@@ -2804,7 +2804,7 @@ async def test_host_registry_coverage(container: dict[str, Any], expected: str) 
         result = await rpc(
             client,
             "tools/call",
-            {"name": "list_host_software", "arguments": {"host_id": "host1", "query": "rt_edr"}},
+            {"name": "list_host_software", "arguments": {"host_id": "host1", "query": "viewer"}},
         )
     assert "private" not in str(result)
     if expected == "error":
@@ -2825,9 +2825,9 @@ async def test_host_registry_coverage(container: dict[str, Any], expected: str) 
 @pytest.mark.parametrize(
     ("query", "names"),
     [
-        ("RT EDR", ["avd", "avd-1.3.0-redos.x86_64", "Endpoint Agent"]),
-        ("avd.service", ["avd", "avd-1.3.0-redos.x86_64", "Endpoint Agent"]),
-        ("avd", ["avd", "avd-1.3.0-redos.x86_64", "Endpoint Agent"]),
+        ("Viewer", ["demoagent", "demoagent-1.3.0-linux.x86_64", "Endpoint Agent"]),
+        ("demoagent.service", ["demoagent", "demoagent-1.3.0-linux.x86_64", "Endpoint Agent"]),
+        ("demoagent", ["demoagent", "demoagent-1.3.0-linux.x86_64", "Endpoint Agent"]),
         ("Example Ltd", ["Some Agent"]),
         ("package-tools", ["Some Agent"]),
     ],
@@ -2836,9 +2836,9 @@ async def test_registry_linux_package_and_windows_publisher(query: str, names: l
     def backend(request: httpx.Request) -> httpx.Response:
         apps = [
             {"DisplayName": name, "DisplayVersion": "1.3.0"}
-            for name in ("avd", "avd-1.3.0-redos.x86_64", "AVD Manager", "javdoc", "avdaemon")
+            for name in ("demoagent", "demoagent-1.3.0-linux.x86_64")
         ]
-        apps.append({"DisplayName": "Endpoint Agent", "ProductID": "avd"})
+        apps.append({"DisplayName": "Endpoint Agent", "ProductID": "demoagent"})
         apps.append(
             {"DisplayName": "Some Agent", "Publisher": "Example Ltd", "ProductID": "package-tools"}
         )
@@ -2855,7 +2855,9 @@ async def test_registry_linux_package_and_windows_publisher(query: str, names: l
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("query", "filename"), [("avd.service", "avd"), ("WinSvc", "WinSvc.exe")])
+@pytest.mark.parametrize(
+    ("query", "filename"), [("demoagent.service", "demoagent"), ("WinSvc", "WinSvc.exe")]
+)
 async def test_service_binary_search_scopes_file_evidence_to_host(
     query: str, filename: str
 ) -> None:

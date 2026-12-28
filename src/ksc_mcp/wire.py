@@ -102,6 +102,7 @@ def as_id(value: Any, source: str) -> str:
 class KscClient:
     def __init__(self, http: httpx.AsyncClient, settings: Settings) -> None:
         self.http = http
+        self.software_products = settings.ksc_software_products
         self.login_headers = settings.login_headers()
         self.verify_tls = settings.ksc_verify_tls
         self.scope = KscScope(

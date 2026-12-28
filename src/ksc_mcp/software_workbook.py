@@ -7,7 +7,6 @@ from xlsxwriter.worksheet import Worksheet
 from .software_report import INVENTORY_STATUSES, GroupSoftwareReport
 from .workbook import workbook_formats, write_row
 
-PRODUCT_LABELS = {"multifactor": "Мультифактор", "rt_edr": "RT EDR"}
 STATUS_LABELS = {
     "found": "Найдено",
     "not_found": "Без совпадений",
@@ -34,7 +33,7 @@ def write_summary(
 
     write_row(sheet, 6, ("Продукт", *(STATUS_LABELS[s] for s in INVENTORY_STATUSES)), header)
     for row, (product, counts) in enumerate(report.coverage.items(), start=7):
-        write_row(sheet, row, (PRODUCT_LABELS[product], *(counts[s] for s in INVENTORY_STATUSES)))
+        write_row(sheet, row, (product, *(counts[s] for s in INVENTORY_STATUSES)))
 
     table_header = 8 + len(report.coverage)
     write_row(sheet, table_header, ("Продукт", "Компонент", "Версия", "Хостов"), header)
@@ -43,7 +42,7 @@ def write_summary(
             sheet,
             row,
             (
-                PRODUCT_LABELS[version.product],
+                version.product,
                 version.component,
                 version.version,
                 version.host_count,
@@ -87,7 +86,7 @@ def write_hosts(sheet: Worksheet, report: GroupSoftwareReport, header: Format) -
                 host.group_id,
                 host.group_path,
                 host.last_agent_connection,
-                PRODUCT_LABELS[product],
+                product,
                 STATUS_LABELS[result.status],
             )
             for match in result.matches or [{}]:

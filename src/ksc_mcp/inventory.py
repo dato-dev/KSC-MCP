@@ -81,17 +81,6 @@ FIND_LIFETIME = 60
 HOST_CHUNK_SIZE = 100
 VIEW_CHUNK_SIZE = 1000
 MAX_CONCURRENT_HOST_REQUESTS = 8
-MULTIFACTOR_NAMES = ("multifactor", "мультифактор")
-RT_EDR_NAMES = ("rtedr", "solaredr", "ртедр", "ртedr")
-AVD_PACKAGE = r"^\s*avd(?:[-_]\d\S*|:(?:amd64|arm64|i386)|\.(?:x86_64|aarch64))?\s*$"
-SOFTWARE_FAMILIES = {
-    ("avd",): re.compile(AVD_PACKAGE, re.IGNORECASE),
-    MULTIFACTOR_NAMES: re.compile(r"(?<![^\W_])(?:multifactor|мультифактор)", re.IGNORECASE),
-    RT_EDR_NAMES: re.compile(
-        AVD_PACKAGE + r"|(?<![^\W_])(?:(?:rt|рт)(?:[\W_]*protect)?|solar)[\W_]*(?:edr|едр)",
-        re.IGNORECASE,
-    ),
-}
 
 
 def linux_kernel_version(row: JsonObject) -> str | None:
@@ -217,6 +206,7 @@ class ViewLimitExceeded(KscError):
 class Inventory:
     def __init__(self, session: KscSession) -> None:
         self.session = session
+        self.software_products = session.client.software_products
 
     @property
     def scope(self) -> KscScope:
@@ -522,7 +512,7 @@ class Inventory:
         self, host_id: str, query: str | None, offset: int, limit: int
     ) -> SoftwarePage:
         inventory = await self.software_inventory(host_id)
-        items = filter_software(inventory, query, search_publisher=True)
+        items = filter_software(inventory, query, self.software_products, search_publisher=True)
         page = take_page(items[offset : offset + limit], offset, len(items))
         return SoftwarePage(
             **page.model_dump(),
@@ -614,12 +604,15 @@ def normalize(value: str) -> str:
 
 
 def filter_software(
-    rows: list[JsonObject], query: str | None, *, search_publisher: bool = False
+    rows: list[JsonObject],
+    query: str | None,
+    products: dict[str, list[str]],
+    *,
+    search_publisher: bool = False,
 ) -> list[JsonObject]:
-    names = software_search_terms(query)
+    names = software_search_terms(query, products)
     if not names:
         return rows
-    pattern = SOFTWARE_FAMILIES.get(names)
     fields = (
         ("DisplayName", "ProductID", "Publisher")
         if search_publisher
@@ -629,21 +622,21 @@ def filter_software(
     def matches(value: Any) -> bool:
         if not isinstance(value, str):
             return False
-        return bool(pattern.search(value)) if pattern else names[0] in normalize(value)
+        normalized = normalize(value)
+        return any(name in normalized for name in names)
 
     return [row for row in rows if any(matches(row.get(field)) for field in fields)]
 
 
-def software_search_terms(query: str | None) -> tuple[str, ...]:
+def software_search_terms(query: str | None, products: dict[str, list[str]]) -> tuple[str, ...]:
     if query is None:
         return ()
     term = normalize(query.strip().casefold().removesuffix(".service"))
     if not term:
         raise ValueError("Software search must contain letters or digits")
-    if term in MULTIFACTOR_NAMES:
-        return MULTIFACTOR_NAMES
-    if term in RT_EDR_NAMES:
-        return RT_EDR_NAMES
+    for product, aliases in products.items():
+        if term == normalize(product):
+            return tuple(normalize(alias) for alias in aliases)
     return (term,)
 
 
