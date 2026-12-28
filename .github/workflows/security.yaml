@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   security:
-    uses: dato-dev/DevSecOpsCommonPipeline/.github/workflows/security.yml@d1be475193ac8a95750c8c6157005d594a50d274 # v1
+    uses: dato-dev/DevSecOpsCommonPipeline/.github/workflows/security.yml@v1.1.2 # v1.1.2
     permissions:
       contents: read
       actions: read
